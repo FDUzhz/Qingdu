@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>轻渡 · 跨设备传输</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><img src="/logo.svg" alt="" />轻渡</div>
+      <nav id="nav"></nav>
+      <div class="spacer"></div>
+      <div id="usage"></div>
+      <button id="shortcuts" data-act="shortcuts" title="快捷键"></button>
+      <button id="settings" data-act="settings"></button>
+      <div id="device"></div>
+    </aside>
+    <main>
+      <header>
+        <h1 id="title">传输台</h1>
+        <button id="jobs" data-act="jobs" title="传输任务" aria-label="传输任务"></button>
+        <button id="capture" data-act="capture"></button>
+        <button id="show" data-act="show" hidden>大屏模式</button>
+        <button id="connection" data-act="pair">连接设备</button>
+      </header>
+      <div id="notice" hidden></div>
+      <div id="sharing" hidden></div>
+      <section id="page"></section>
+    </main>
+    <div id="drop" hidden>松开即可发送文件</div>
+    <dialog id="modal"><div id="box"></div></dialog>
+    <div id="uploads" hidden></div>
+    <div id="toast" role="status" hidden></div>
+    <input type="file" id="files" multiple hidden />
+    <script src="/video.js"></script>
+    <script src="/workspace.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

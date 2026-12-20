@@ -1,0 +1,12 @@
+.DS_Store
+/dist/
+/qdicon_windows_amd64.syso
+*.test
+*.log
+.env
+.env.*
+*.pem
+/settings.json
+/preferences.json
+/local-options.json
+/files/
