@@ -51,10 +51,11 @@ async function readDesktopPackets(response, onPacket, onBeat) {
   }
 }
 
-function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID = '') {
+function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID = '', grant) {
+  const session = grant ? 'until=' + encodeURIComponent(grant) + '&' : '';
   const frameURL = reverseID
     ? '/reverse/frame?id=' + reverseID + '&quality='
-    : '/api/frame?quality=';
+    : '/api/frame?' + session + 'quality=';
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   const stage = canvas.parentElement;
   const levels = ['sharp', 'smooth', 'wan', 'lite'];
@@ -88,9 +89,11 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
     size();
   };
   function clear() {
+    const wasLive = canvas.dataset.live;
     ready = false;
     canvas.dataset.live = '';
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (wasLive) release();
   }
   function draw(frame) {
     const width = frame.displayWidth || frame.width,
@@ -127,7 +130,6 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
     clearTimeout(reconnect);
     active?.abort();
     active = null;
-    if (canvas.dataset.live) release();
     clear();
   }
   async function still(signal) {
@@ -144,7 +146,7 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
       image.close();
     }
   }
-  async function legacy(signal) {
+  async function legacy(signal, received) {
     codec = reverseID ? 'JPEG' : '兼容 JPEG';
     while (!signal.aborted) {
       const res = await fetch(frameURL + (reverseID ? quality.value : 'high'), { signal });
@@ -155,28 +157,24 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
         if (!signal.aborted) {
           bytes += blob.size;
           draw(image);
+          received();
         }
       } finally {
         image.close();
       }
     }
   }
-  async function stream(controller, profile) {
+  async function stream(controller, profile, received) {
     const { signal } = controller;
     let newest,
       raf,
       decoder,
-      watchdog,
+      decodeTimeout,
       first = true,
       base = Infinity,
-      lagCount = 0,
-      firstReceived;
-    const resetTimeout = () => {
-      clearTimeout(watchdog);
-      watchdog = setTimeout(() => controller.abort(Error('视频超时')), 8000);
-    };
+      lagCount = 0;
     const dispose = () => {
-      clearTimeout(watchdog);
+      clearTimeout(decodeTimeout);
       cancelAnimationFrame(raf);
       newest?.close();
       newest = null;
@@ -184,8 +182,7 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
     };
     signal.addEventListener('abort', dispose, { once: true });
     try {
-      resetTimeout();
-      const res = await fetch('/api/video?profile=' + profile, { signal });
+      const res = await fetch('/api/video?' + session + 'profile=' + profile, { signal });
       if (!res.ok) throw Error('视频启动失败');
       codec = 'H.264';
       decoder = new VideoDecoder({
@@ -194,6 +191,8 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
             frame.close();
             return;
           }
+          clearTimeout(decodeTimeout);
+          decodeTimeout = null;
           // Decode reference frames in order, present only the latest on each refresh.
           newest?.close();
           newest = frame;
@@ -218,7 +217,7 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
         res,
         (config, data, timestamp) => {
           if (signal.aborted) throw signal.reason;
-          resetTimeout();
+          received();
           if (first) {
             if (!config.length) throw Error('缺少关键帧');
             const avc =
@@ -231,7 +230,6 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
               hardwareAcceleration: 'no-preference',
             });
             first = false;
-            firstReceived = performance.now();
           }
           // Offset cancels the two computers' different clocks. Measure growth
           // above the fastest arrival, not absolute one-way network latency.
@@ -240,14 +238,15 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
           lagCount = delta - base > 230 ? lagCount + 1 : 0;
           if (decoder.decodeQueueSize > 14 || lagCount > 10) throw Error('画面积压');
           bytes += data.length + config.length;
+          // A connected stream can still stall in the decoder. An idle
+          // desktop sends only heartbeats and needs no new decoded frame.
+          decodeTimeout ??= setTimeout(() => controller.abort(Error('等待解码超时')), 3500);
           decoder.decode(
             new EncodedVideoChunk({ type: config.length ? 'key' : 'delta', timestamp, data }),
           );
         },
         () => {
-          if (!first && !ready && performance.now() - firstReceived > 3500)
-            throw Error('等待解码超时');
-          resetTimeout();
+          if (!first) received();
         },
       );
     } finally {
@@ -271,11 +270,8 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
         : '正在连接视频…';
     drawn = bytes = 0;
     clock = performance.now();
-    try {
-      if (frozen) await still(controller.signal);
-      else if (fallback) await legacy(controller.signal);
-      else await stream(controller, auto ? levels[level] : quality.value);
-    } catch (err) {
+    let watchdog;
+    const retry = () => {
       if (stopped || active !== controller) return;
       halt();
       if (frozen) {
@@ -286,10 +282,28 @@ function desktopPlayer(canvas, quality, stats, freeze, scale, release, reverseID
       errors++;
       stats.textContent = fallback
         ? reverseID
-          ? '未收到画面，请检查 Windows 是否已锁屏'
+          ? '未收到 Windows 画面，正在重连…'
           : '等待重新连接…'
         : '正在调整视频连接…';
       reconnect = setTimeout(start, fallback ? 1500 : 260);
+    };
+    // Cover the entire frame request, including the response body and image
+    // decode. A pending createImageBitmap cannot itself be aborted.
+    const received = () => {
+      if (controller.signal.aborted) return;
+      clearTimeout(watchdog);
+      watchdog = setTimeout(retry, frozen ? 15000 : ready ? 5000 : 8000);
+    };
+    controller.signal.addEventListener('abort', () => clearTimeout(watchdog), { once: true });
+    received();
+    try {
+      if (frozen) await still(controller.signal);
+      else if (fallback) await legacy(controller.signal, received);
+      else await stream(controller, auto ? levels[level] : quality.value, received);
+    } catch {
+      retry();
+    } finally {
+      clearTimeout(watchdog);
     }
   }
   function reset() {

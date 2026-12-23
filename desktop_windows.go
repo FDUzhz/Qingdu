@@ -92,12 +92,14 @@ func showSharing(h, mode uintptr) {
 	user32.NewProc("RegisterHotKey").Call(h, 2, 0x4003, 0x1b)
 }
 
-func screenshot(q string) []byte {
+// Windows uses the authenticated reverse session, never direct /api/input.
+func canControlDesktop() bool { return false }
+func screenshot(q string) (data []byte, revoked bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	img, err := desktopImage("remote", profiles[q].width)
 	if err != nil || img == nil {
-		return nil
+		return nil, false
 	}
 	var buf bytes.Buffer
 	if q == "still" {
@@ -113,9 +115,9 @@ func screenshot(q string) []byte {
 		err = jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})
 	}
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return buf.Bytes()
+	return buf.Bytes(), false
 }
 
 // Win64 INPUT's union begins at offset 8 and occupies 32 bytes.

@@ -36,6 +36,9 @@ var (
 	oldRect       winRect
 	compat        = flag.Bool("compat", false, "use the system browser instead of WebView2")
 	compatURL     string
+	compatLabel   uintptr
+	compatButton  uintptr
+	compatFont    uintptr
 	restartOnce   sync.Once
 	closing       atomic.Bool
 )
@@ -44,6 +47,8 @@ const (
 	wmHideShot   = 0x8001
 	wmRevealShot = 0x8002
 	windowStyle  = 0x00CF0000 | 0x02000000 | 0x04000000
+	compatWidth  = 376
+	compatHeight = 180
 )
 
 type winRect struct{ Left, Top, Right, Bottom int32 }
@@ -175,6 +180,8 @@ func windowProc(h, msg, w, l uintptr) uintptr {
 	case 0x0007:
 		if windowReady {
 			_ = browser.GetController().MoveFocus(edge.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+		} else if compatButton != 0 {
+			user32.NewProc("SetFocus").Call(compatButton)
 		}
 	case 0x02e0: // WM_DPICHANGED
 		// Let Windows resize this window for the target monitor.
@@ -182,6 +189,9 @@ func windowProc(h, msg, w, l uintptr) uintptr {
 		var r winRect
 		user32.NewProc("CopyRect").Call(uintptr(unsafe.Pointer(&r)), l)
 		user32.NewProc("SetWindowPos").Call(h, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x14)
+		if compatButton != 0 {
+			layoutCompat(w & 0xffff)
+		}
 		return 0
 	case wmSharing:
 		showSharing(h, w)
@@ -248,14 +258,68 @@ func openCompat(h uintptr) {
 	}
 	showWindow.Call(h, 6)
 }
+
+func dpiPixels(dip, dpi uintptr) uintptr { return (dip*dpi + 48) / 96 }
+
+// PerMonitorV2 scales the frame. The two child controls and their shared
+// font must be rescaled explicitly when moving between monitors.
+func layoutCompat(dpi uintptr) {
+	px := func(dip uintptr) uintptr { return dpiPixels(dip, dpi) }
+	font, _, _ := gdi32.NewProc("CreateFontW").Call(-px(16), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, uintptr(unsafe.Pointer(utf("Microsoft YaHei UI"))))
+	if font != 0 {
+		sendMessage.Call(compatLabel, 0x0030, font, 1) // WM_SETFONT
+		sendMessage.Call(compatButton, 0x0030, font, 1)
+		if compatFont != 0 {
+			deleteObject.Call(compatFont)
+		}
+		compatFont = font
+	}
+	move := user32.NewProc("MoveWindow")
+	move.Call(compatLabel, px(20), px(16), px(320), px(52), 1)
+	move.Call(compatButton, px(20), px(76), px(166), px(40), 1)
+}
+
 func attachCompat(h, instance uintptr, url string) {
 	compatURL = url
 	user32.NewProc("SetWindowTextW").Call(h, uintptr(unsafe.Pointer(utf("轻渡 · 兼容模式"))))
-	createWindow.Call(0, uintptr(unsafe.Pointer(utf("STATIC"))), uintptr(unsafe.Pointer(utf("轻渡已切换到浏览器。使用时请保持此窗口运行。"))), 0x50000000, 18, 20, 444, 40, h, 0, instance, 0)
-	createWindow.Call(0, uintptr(unsafe.Pointer(utf("BUTTON"))), uintptr(unsafe.Pointer(utf("重新打开轻渡"))), 0x50010000, 18, 65, 180, 40, h, 200, instance, 0)
+	dpi := dpiFor(h)
+	user32.NewProc("SetWindowPos").Call(h, 0, 0, 0, dpiPixels(compatWidth, dpi), dpiPixels(compatHeight, dpi), 0x16)
+	compatLabel, _, _ = createWindow.Call(0, uintptr(unsafe.Pointer(utf("STATIC"))), uintptr(unsafe.Pointer(utf("轻渡在默认浏览器中运行。\r\n使用期间请保持此窗口开启。"))), 0x50000000, 0, 0, 0, 0, h, 0, instance, 0)
+	compatButton, _, _ = createWindow.Call(0, uintptr(unsafe.Pointer(utf("BUTTON"))), uintptr(unsafe.Pointer(utf("重新打开轻渡"))), 0x50010000, 0, 0, 0, 0, h, 200, instance, 0)
+	layoutCompat(dpiFor(h))
 	showApp(h)
 	openCompat(h)
 }
+
+// A hidden WebView can suspend requestAnimationFrame. Give the first paint
+// a full 15 seconds after restoring the window, even after a long minimize.
+func waitForPaint(ready <-chan struct{}, visible func() bool) bool {
+	const timeout = 15 * time.Second
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.Now().Add(timeout)
+	for {
+		select {
+		case <-ready:
+			return true
+		case <-tick.C:
+			if !visible() {
+				deadline = time.Time{}
+			} else if deadline.IsZero() {
+				deadline = time.Now().Add(timeout)
+			} else if !time.Now().Before(deadline) {
+				// The paint acknowledgement may have raced the final tick.
+				select {
+				case <-ready:
+					return true
+				default:
+					return false
+				}
+			}
+		}
+	}
+}
+
 func nativeRun(url string) {
 	shell32.NewProc("SetCurrentProcessExplicitAppUserModelID").Call(uintptr(unsafe.Pointer(utf("Qingdu.Desktop"))))
 	// The embedded PerMonitorV2 manifest takes effect before COM initialization.
@@ -276,10 +340,12 @@ func nativeRun(url string) {
 	}
 	scale := max(96, metric(11)*3)
 	width, height := min(1150*scale/96, metric(0)*9/10), min(820*scale/96, metric(1)*9/10)
+	style := uintptr(windowStyle)
 	if useCompat {
-		width, height = 490, 180
+		style &^= 0x00040000 | 0x00010000 // Fixed-size notice, still minimizable.
+		width, height = compatWidth*scale/96, compatHeight*scale/96
 	}
-	h, _, _ := createWindow.Call(0x40000, atom, uintptr(unsafe.Pointer(utf("轻渡 · 正在启动…"))), windowStyle, 0x80000000, 0x80000000, uintptr(width), uintptr(height), 0, 0, instance, 0)
+	h, _, _ := createWindow.Call(0x40000, atom, uintptr(unsafe.Pointer(utf("轻渡 · 正在启动…"))), style, 0x80000000, 0x80000000, uintptr(width), uintptr(height), 0, 0, instance, 0)
 	if h == 0 {
 		fatal("无法创建轻渡窗口")
 		return
@@ -291,6 +357,9 @@ func nativeRun(url string) {
 	if useCompat {
 		attachCompat(h, instance, url)
 		processMessages()
+		if compatFont != 0 {
+			deleteObject.Call(compatFont)
+		}
 		return
 	}
 	menu, _, _ := user32.NewProc("GetSystemMenu").Call(h, 0)
@@ -299,13 +368,19 @@ func nativeRun(url string) {
 	// A stalled Embed pumps Win32 messages but may never return. Wait for
 	// confirmation from the painted UI rather than for the remote Mac.
 	go func() {
-		select {
-		case <-current.uiReady:
+		iconic, visible := user32.NewProc("IsIconic"), user32.NewProc("IsWindowVisible")
+		painted := waitForPaint(current.uiReady, func() bool {
+			minimized, _, _ := iconic.Call(h)
+			shown, _, _ := visible.Call(h)
+			return shown != 0 && minimized == 0
+		})
+		if closing.Load() {
+			return
+		}
+		if painted {
 			user32.NewProc("SetWindowTextW").Call(h, uintptr(unsafe.Pointer(utf("轻渡"))))
-		case <-time.After(15 * time.Second):
-			if minimized, _, _ := user32.NewProc("IsIconic").Call(h); minimized == 0 {
-				restartCompat()
-			}
+		} else {
+			restartCompat()
 		}
 	}()
 	browser = edge.NewChromium()

@@ -24,7 +24,62 @@ type reverseSession struct {
 	cancel        context.CancelFunc
 	requests      chan *frameRequest
 	pending       *frameRequest // protected by App.Mutex
-	input         chan Input
+	inputReady    chan struct{}
+	input         []queuedInput // protected by App.Mutex
+}
+
+type queuedInput struct {
+	event Input
+	at    time.Time
+}
+
+// Coalesce adjacent pointer positions, never clicks or motion across a click.
+// On overload abandon the backlog and lift any held button. Replaying an old
+// drag after the viewer has moved on could affect an unrelated window.
+func (s *reverseSession) enqueue(event Input) bool {
+	n := len(s.input)
+	if n > 0 && event.Kind == "move" && s.input[n-1].event.Kind == "move" {
+		s.input[n-1] = queuedInput{event, time.Now()}
+		return true
+	}
+	ok := true
+	if n >= 128 {
+		s.input = nil
+		ok = event.Kind == "release" || event.Kind == "up"
+		event = Input{Kind: "release"}
+	}
+	s.input = append(s.input, queuedInput{event, time.Now()})
+	if n == 0 {
+		s.notifyInput()
+	}
+	return ok
+}
+
+func (s *reverseSession) notifyInput() {
+	select {
+	case s.inputReady <- struct{}{}:
+	default:
+	}
+}
+
+func (s *reverseSession) takeInput() []Input {
+	if len(s.input) == 0 {
+		return nil
+	}
+	if time.Since(s.input[0].at) > 2*time.Second {
+		s.input = nil
+		return []Input{{Kind: "release"}}
+	}
+	n := min(32, len(s.input))
+	events := make([]Input, n)
+	for i, x := range s.input[:n] {
+		events[i] = x.event
+	}
+	s.input = s.input[n:]
+	if len(s.input) > 0 {
+		s.notifyInput()
+	}
+	return events
 }
 
 type frameRequest struct {
@@ -38,7 +93,7 @@ type pollResult struct {
 
 func newSession(key, mode, pin string, until time.Time) *reverseSession {
 	ctx, cancel := context.WithDeadline(context.Background(), until)
-	return &reverseSession{id: key, mode: mode, pin: pin, until: until, seen: time.Now(), ctx: ctx, cancel: cancel, requests: make(chan *frameRequest), input: make(chan Input, 128)}
+	return &reverseSession{id: key, mode: mode, pin: pin, until: until, seen: time.Now(), ctx: ctx, cancel: cancel, requests: make(chan *frameRequest), inputReady: make(chan struct{}, 1)}
 }
 func (a *App) validSession(s *reverseSession) bool {
 	return s != nil && s == a.reverse && s.pin == a.config.Peer && s.ctx.Err() == nil && time.Now().Before(s.until)
@@ -107,11 +162,11 @@ func (a *App) remoteWindows(w http.ResponseWriter, r *http.Request, role, pin st
 	switch path {
 	case "/api/reverse/poll":
 		var jobs <-chan *frameRequest
-		var events <-chan Input
+		var events <-chan struct{}
 		if q.Get("lane") == "frame" {
 			jobs = s.requests
 		} else if q.Get("lane") == "input" && s.mode == "control" {
-			events = s.input
+			events = s.inputReady
 		} else {
 			fail(w, "未授权控制", 403)
 			return
@@ -126,17 +181,15 @@ func (a *App) remoteWindows(w http.ResponseWriter, r *http.Request, role, pin st
 		case <-time.After(time.Second):
 		case req := <-jobs:
 			result.Seq, result.Quality = req.Seq, req.Quality
-		case event := <-events:
-			result.Events = append(result.Events, event)
-		drain:
-			for len(result.Events) < 32 {
-				select {
-				case e := <-events:
-					result.Events = append(result.Events, e)
-				default:
-					break drain
-				}
+		case <-events:
+			a.Lock()
+			if !a.validSession(s) || r.Context().Err() != nil {
+				a.Unlock()
+				fail(w, "共享已结束", 403)
+				return
 			}
+			result.Events = s.takeInput()
+			a.Unlock()
 		}
 		reply(w, result)
 	case "/api/reverse/picture":
@@ -181,15 +234,14 @@ func (a *App) localWindows(w http.ResponseWriter, r *http.Request) {
 		}
 		a.Lock()
 		defer a.Unlock()
-		if !a.validSession(s) || s.mode != "control" {
+		if !a.validSession(s) || s.mode != "control" || r.Context().Err() != nil {
 			fail(w, "未授权控制", 403)
 			return
 		}
-		select {
-		case s.input <- event:
+		if s.enqueue(event) {
 			reply(w, true)
-		default:
-			fail(w, "输入过快", 429)
+		} else {
+			fail(w, "输入积压，已取消未执行的操作", 429)
 		}
 	case r.URL.Path == "/reverse/frame" && r.Method == "GET":
 		quality := r.URL.Query().Get("quality")
@@ -263,7 +315,9 @@ func (l desktopLink) call(ctx context.Context, action string, body []byte, out *
 		return errors.New("桌面连接已结束")
 	}
 	if out != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(out)
+		// One batch can contain 32 text entries, each up to 2048 bytes.
+		// JSON escaping can turn a single byte into six bytes.
+		return json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(out)
 	}
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 	return err

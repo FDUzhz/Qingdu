@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -145,6 +146,11 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, role, pin string) {
 		}
 		state := M{"batch": true, "showID": a.showID, "presenting": time.Now().Before(a.viewerUntil), "revision": a.revision, "online": role == "pc" || time.Since(a.seen) < 15*time.Second, "mode": mode, "until": a.until.UnixMilli(), "folder": folderName(a.config.Folder)}
 		state["bidirectional"] = true
+		if role == "mac" {
+			state["peerVersion"] = a.peerVersion
+		} else {
+			state["peerVersion"] = appVersion
+		}
 		if s := a.reverse; a.validSession(s) {
 			state["reverseMode"], state["reverseUntil"], state["reverseID"] = s.mode, s.until.UnixMilli(), s.id
 		}
@@ -170,7 +176,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, role, pin string) {
 					return
 				}
 				defer f.Close()
-				serve(w, r, f, it.Name)
+				info, err := f.Stat()
+				if err != nil || !info.Mode().IsRegular() || info.Size() != it.Size {
+					fail(w, "轻渡中的文件副本不完整，请从源设备重新发送", 409)
+					return
+				}
+				serve(w, r, f, it.Name, info.ModTime())
 				return
 			}
 		}
@@ -191,7 +202,7 @@ func folderName(dir string) string {
 func cleanName(s string) string {
 	s = path.Base(strings.ReplaceAll(s, "\\", "/"))
 	return strings.Map(func(c rune) rune {
-		if unicode.IsControl(c) || strings.ContainsRune("<>:\"|?*\u202e", c) {
+		if unicode.IsControl(c) || unicode.Is(unicode.Bidi_Control, c) || strings.ContainsRune("/<>:\"|?*", c) {
 			return '_'
 		}
 		return c
@@ -232,12 +243,25 @@ func (a *App) acceptFile(role, pin, name string, size int64, src io.Reader) (Ite
 	return a.receiveFile(role, pin, name, size, src, "")
 }
 func (a *App) receiveFile(role, pin, name string, size int64, src io.Reader, token string) (Item, error) {
-	it := Item{ID: id(), From: role, Time: time.Now().UnixMilli(), Name: cleanName(name), UploadID: token}
+	it := Item{ID: id(), From: role, Time: time.Now().UnixMilli(), Name: cleanName(name), UploadID: token, Size: size}
 	if it.Name == "" || it.Name == "." || it.Name == ".." || len(it.Name) > 1024 {
 		return it, fmt.Errorf("无效文件名")
 	}
 	if size < 0 || size > 64<<30 {
 		return it, fmt.Errorf("请发送不超过 64 GB 的单个文件")
+	}
+	// A lost acknowledgement can trigger another multi-GB upload. Compare the
+	// stream directly instead of requiring room for a second copy on disk.
+	if token != "" {
+		a.Lock()
+		saved, err := a.priorUpload(pin, it)
+		a.Unlock()
+		if err != nil {
+			return Item{}, err
+		}
+		if saved.ID != "" {
+			return a.verifyRetry(pin, saved, src)
+		}
 	}
 	f, e := os.OpenFile(a.file(it.ID), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
@@ -250,19 +274,67 @@ func (a *App) receiveFile(role, pin, name string, size int64, src io.Reader, tok
 		return it, fmt.Errorf("传输不完整，请检查磁盘空间和连接")
 	}
 	committed, err := a.commit(pin, it)
-	if err != nil || committed.ID != it.ID {
-		os.Remove(a.file(it.ID))
+	if err == nil && committed.ID == it.ID {
+		return committed, nil
 	}
-	return committed, err
+	defer os.Remove(a.file(it.ID))
+	if err != nil {
+		return Item{}, err
+	}
+	// Another copy finished while this upload was still in progress.
+	incoming, err := os.Open(a.file(it.ID))
+	if err != nil {
+		return Item{}, fmt.Errorf("无法核对传输内容，请重试")
+	}
+	defer incoming.Close()
+	return a.verifyRetry(pin, committed, incoming)
 }
-func (a *App) commit(pin string, it Item) (Item, error) {
+
+func (a *App) verifyRetry(pin string, saved Item, src io.Reader) (Item, error) {
+	old, err := os.Open(a.file(saved.ID))
+	if err != nil {
+		return Item{}, fmt.Errorf("原文件已移除，请重新选择文件发送")
+	}
+	defer old.Close()
+	info, err := old.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != saved.Size {
+		return Item{}, fmt.Errorf("原文件不完整，请重新选择文件发送")
+	}
+	left, right := make([]byte, 128<<10), make([]byte, 128<<10)
+	for size := saved.Size; size > 0; {
+		n := min(size, int64(len(left)))
+		if _, err := io.ReadFull(old, left[:n]); err != nil {
+			return Item{}, fmt.Errorf("无法读取原文件，请重新选择文件发送")
+		}
+		if _, err := io.ReadFull(src, right[:n]); err != nil {
+			return Item{}, fmt.Errorf("传输不完整，请检查连接后重试")
+		}
+		if !bytes.Equal(left[:n], right[:n]) {
+			return Item{}, fmt.Errorf("重试内容与原记录不一致，请重新选择文件发送")
+		}
+		size -= n
+	}
+	if _, err := io.ReadFull(src, right[:1]); err != io.EOF {
+		return Item{}, fmt.Errorf("重试文件长度有误，请重新选择文件发送")
+	}
+	// A pairing or a history entry can be removed while the body is read.
 	a.Lock()
 	defer a.Unlock()
+	current, err := a.priorUpload(pin, saved)
+	if err != nil {
+		return Item{}, err
+	}
+	if current.ID != saved.ID {
+		return Item{}, fmt.Errorf("原记录已变化，请重新选择文件发送")
+	}
+	return current, nil
+}
+
+// Caller holds the application mutex. A zero Item means a new transfer.
+func (a *App) priorUpload(pin string, it Item) (Item, error) {
 	if pin != "" && pin != a.config.Peer {
 		return Item{}, fmt.Errorf("已取消配对")
 	}
-	// Concurrent retries can both finish writing. Commit one entry and discard
-	// the redundant temporary copy even if the earlier HTTP response was lost.
 	if it.UploadID != "" {
 		for _, saved := range a.config.Items {
 			if saved.UploadID == it.UploadID && saved.From == it.From {
@@ -272,6 +344,15 @@ func (a *App) commit(pin string, it Item) (Item, error) {
 				return saved, nil
 			}
 		}
+	}
+	return Item{}, nil
+}
+
+func (a *App) commit(pin string, it Item) (Item, error) {
+	a.Lock()
+	defer a.Unlock()
+	if saved, err := a.priorUpload(pin, it); err != nil || saved.ID != "" {
+		return saved, err
 	}
 	old := a.config.Items
 	a.config.Items = append([]Item{it}, old...)
@@ -284,12 +365,7 @@ func (a *App) commit(pin string, it Item) (Item, error) {
 	}
 	return it, nil
 }
-func serve(w http.ResponseWriter, r *http.Request, f *os.File, name string) {
-	info, e := f.Stat()
-	if e != nil || !info.Mode().IsRegular() {
-		fail(w, "文件不可用", 404)
-		return
-	}
+func serve(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, name string, modified time.Time) {
 	t := "application/octet-stream"
 	disposition := "attachment"
 	if r.URL.Query().Get("preview") == "1" {
@@ -299,10 +375,10 @@ func serve(w http.ResponseWriter, r *http.Request, f *os.File, name string) {
 		}
 	}
 	w.Header().Set("Content-Type", t)
-	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": name}))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": portableName(name)}))
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; object-src 'self'; style-src 'unsafe-inline'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, name, info.ModTime(), f)
+	http.ServeContent(w, r, name, modified, f)
 }
 
 // Never follow links, reveal dotfiles or resolve a path outside the selected folder.
@@ -325,6 +401,88 @@ func allowed(root *os.Root, s string) bool {
 	}
 	return true
 }
+
+// Check the live share for every read, including a long-running single file.
+// Embedding ReadSeeker rather than *os.File prevents io.Copy skipping Read.
+type sharedReader struct {
+	io.ReadSeeker
+	check func() error
+}
+
+func (f sharedReader) Read(p []byte) (int, error) {
+	if err := f.check(); err != nil {
+		return 0, err
+	}
+	return f.ReadSeeker.Read(p)
+}
+
+func addSharedFile(z *zip.Writer, root *os.Root, src, dst string, check func() error) error {
+	f, err := root.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("共享文件不可用")
+	}
+	entry, err := z.CreateHeader(&zip.FileHeader{Name: dst, Method: zip.Store, Modified: info.ModTime()})
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(entry, sharedReader{f, check})
+	if err != nil {
+		return err
+	}
+	if n != info.Size() {
+		return fmt.Errorf("打包时文件大小已变化")
+	}
+	return nil
+}
+
+func addSharedFolder(z *zip.Writer, root *os.Root, src, dst string, check func() error) error {
+	entries, err := fs.ReadDir(root.FS(), src)
+	if err != nil {
+		return err
+	}
+	// Keep a separate collision set at each level for files and directories.
+	used := make(map[string]bool)
+	for _, entry := range entries {
+		if err := check(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || strings.Contains(name, "\\") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+		in := path.Join(src, name)
+		if !allowed(root, in) {
+			return fmt.Errorf("共享路径已变化")
+		}
+		out := path.Join(dst, archiveName(Item{Name: name}, used))
+		if info.IsDir() {
+			err = addSharedFolder(z, root, in, out, check)
+		} else {
+			err = addSharedFile(z, root, in, out, check)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	// The ZIP path of a descendant already implies its parent.
+	if len(used) == 0 {
+		_, err = z.Create(dst + "/")
+	}
+	return err
+}
+
 func (a *App) browse(w http.ResponseWriter, r *http.Request) {
 	a.Lock()
 	dir := a.config.Folder
@@ -353,50 +511,42 @@ func (a *App) browse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	check := func() error {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		a.Lock()
+		valid := a.config.Folder == dir
+		a.Unlock()
+		if !valid {
+			return fmt.Errorf("共享已停止")
+		}
+		return nil
+	}
 	if r.URL.Path == "/api/read" {
-		serve(w, r, f, path.Base(s))
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() || check() != nil {
+			fail(w, "共享文件不可用", 404)
+			return
+		}
+		serve(w, r, sharedReader{f, check}, path.Base(s), info.ModTime())
 		return
 	}
 	if r.URL.Path == "/api/zip" {
+		info, err := f.Stat()
+		if err != nil || !info.IsDir() || check() != nil {
+			fail(w, "共享目录不可用", 404)
+			return
+		}
 		name := path.Base(s)
 		if s == "." {
 			name = folderName(dir)
 		}
+		name = portableName(name)
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name + ".zip"}))
 		z := zip.NewWriter(w)
-		err := fs.WalkDir(root.FS(), s, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !allowed(root, p) {
-				if d.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				return nil
-			}
-			a.Lock()
-			valid := a.config.Folder == dir
-			a.Unlock()
-			if !valid {
-				return fmt.Errorf("共享已停止")
-			}
-			in, e := root.Open(p)
-			if e != nil {
-				return e
-			}
-			defer in.Close()
-			dst, e := z.CreateHeader(&zip.FileHeader{Name: path.Join(name, strings.TrimPrefix(p, s+"/")), Method: zip.Store})
-			if e != nil {
-				return e
-			}
-			_, e = io.Copy(dst, in)
-			return e
-		})
-		if err != nil || z.Close() != nil {
+		if addSharedFolder(z, root, s, name, check) != nil || check() != nil || z.Close() != nil {
 			panic(http.ErrAbortHandler)
 		}
 		return

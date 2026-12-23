@@ -9,14 +9,16 @@ import (
 
 // Preferences are local to a device and independent of the rotating loopback port.
 type Preferences struct {
-	Theme   string
-	Compact bool
-	Quiet   bool
-	Quality string
+	Theme    string
+	TextSize string
+	Compact  bool
+	Quiet    bool
+	Quality  string
 }
 
 func (p Preferences) valid() bool {
-	return slices.Contains([]string{"system", "light", "dark"}, p.Theme) &&
+	return slices.Contains([]string{"", "large", "largest"}, p.TextSize) &&
+		slices.Contains([]string{"system", "light", "dark"}, p.Theme) &&
 		slices.Contains([]string{"auto", "native", "sharp", "smooth", "wan", "lite", "jpeg"}, p.Quality)
 }
 func (a *App) loadPreferences() {

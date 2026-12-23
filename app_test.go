@@ -158,6 +158,8 @@ func TestAuthorization(t *testing.T) {
 }
 func TestLoopback(t *testing.T) {
 	a := setup(t)
+	a.test = true
+	defer func() { a.Lock(); a.stopPairing(); a.Unlock() }()
 	r := httptest.NewRequest("POST", a.origin+"/pair", nil)
 	w := httptest.NewRecorder()
 	a.local(w, r)

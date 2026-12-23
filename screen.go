@@ -14,6 +14,8 @@ type Input struct {
 	Kind, Code, Text      string
 	X, Y, Delta           float64
 	Button, Clicks, Flags int
+	Buttons               *uint16 `json:",omitempty"`
+	GrantUntil            int64   `json:",omitempty"`
 }
 
 var capture sync.Mutex
@@ -46,6 +48,16 @@ func (a *App) stopScreen() {
 }
 func validGrant(mode string, hours int) bool {
 	return (mode == "view" || mode == "control") && hours >= 1 && hours <= 24
+}
+
+// The viewer echoes the host's deadline verbatim, without comparing device
+// clocks. Older viewers omit it. A delayed request from an earlier grant must
+// never replace a new stream or deliver a click on a different display.
+func (a *App) canView(r *http.Request, role, pin string) bool {
+	grant := r.URL.Query().Get("until")
+	return (role == "mac" || role == "pc" && pin != "" && a.config.Peer == pin) &&
+		a.mode != "" && time.Now().Before(a.until) && r.Context().Err() == nil &&
+		(grant == "" || grant == strconv.FormatInt(a.until.UnixMilli(), 10))
 }
 func (a *App) grant(w http.ResponseWriter, mode string, hours int) {
 	if mode == "" {
@@ -108,9 +120,13 @@ func (a *App) grant(w http.ResponseWriter, mode string, hours int) {
 			fail(w, "无法开始共享。请确认 Mac 已更新至 1.5.0、在线且没有其他共享。", 409)
 			return
 		}
-		go a.hostWindows(s, link, "frame", screenshot, postInput)
+		grab := func(quality string) []byte {
+			data, _ := screenshot(quality)
+			return data
+		}
+		go a.hostWindows(s, link, "frame", grab, postInput)
 		if mode == "control" {
-			go a.hostWindows(s, link, "input", screenshot, postInput)
+			go a.hostWindows(s, link, "input", grab, postInput)
 		}
 	}
 	a.mode = mode
@@ -130,19 +146,19 @@ func (a *App) frame(w http.ResponseWriter, r *http.Request, role, pin string) {
 	defer capture.Unlock()
 	a.Lock()
 	epoch := a.grantEpoch
-	ok := time.Now().Before(a.until) && (role == "mac" || a.config.Peer == pin)
+	ok := a.canView(r, role, pin)
 	a.Unlock()
 	if !ok {
 		fail(w, "共享已停止", 403)
 		return
 	}
-	if r.Context().Err() != nil {
-		return
-	}
 	quality := r.URL.Query().Get("quality")
-	data := screenshot(quality)
+	data, revoked := screenshot(quality)
 	a.Lock()
-	stillAllowed := epoch == a.grantEpoch && time.Now().Before(a.until) && (role == "mac" || a.config.Peer == pin)
+	if revoked && epoch == a.grantEpoch {
+		a.stopScreen()
+	}
+	stillAllowed := epoch == a.grantEpoch && a.canView(r, role, pin)
 	a.Unlock()
 	if !stillAllowed {
 		fail(w, "共享已停止", 403)
@@ -167,8 +183,14 @@ func (a *App) input(w http.ResponseWriter, r *http.Request, role, pin string) {
 	}
 	a.Lock()
 	defer a.Unlock()
-	if role != "pc" || a.config.Peer != pin || a.mode != "control" || !time.Now().Before(a.until) {
+	if role != "pc" || !a.canView(r, role, pin) || a.mode != "control" ||
+		x.GrantUntil != 0 && x.GrantUntil != a.until.UnixMilli() {
 		fail(w, "未授权控制", 403)
+		return
+	}
+	if !canControlDesktop() {
+		a.stopScreen()
+		fail(w, "屏幕已断开或控制权限已撤销，请在 Mac 上重新授权", 403)
 		return
 	}
 	a.applyInput(x, postInput)
@@ -182,23 +204,32 @@ func validInput(x Input) bool {
 	return false
 }
 func (a *App) applyInput(x Input, inject func(Input)) {
+	// A lost mouseup can be detected on the next unpressed move. Also release
+	// the previous button before starting a different drag.
+	if a.mouseTimer != nil && (x.Kind == "down" || x.Kind == "move" && x.Buttons != nil && *x.Buttons == 0) {
+		a.mouseTimer.Stop()
+		a.mouseTimer = nil
+		inject(Input{Kind: "release"})
+	}
 	// Never leave a remote drag pressed when the viewer loses its connection.
 	if x.Kind == "down" || x.Kind == "move" && a.mouseTimer != nil {
 		a.lastInput = time.Now()
 		if a.mouseTimer == nil {
-			a.mouseTimer = time.AfterFunc(5*time.Second, func() {
+			var timer *time.Timer
+			timer = time.AfterFunc(5*time.Second, func() {
 				a.Lock()
 				defer a.Unlock()
-				if a.mouseTimer == nil {
+				if a.mouseTimer != timer {
 					return
 				}
 				if d := time.Since(a.lastInput); d < 5*time.Second {
 					a.mouseTimer.Reset(5*time.Second - d)
 					return
 				}
-				releaseInputs()
+				inject(Input{Kind: "release"})
 				a.mouseTimer = nil
 			})
+			a.mouseTimer = timer
 		}
 	} else if (x.Kind == "release" || x.Kind == "up") && a.mouseTimer != nil {
 		a.mouseTimer.Stop()

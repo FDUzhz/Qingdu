@@ -23,6 +23,30 @@ type downloadSource struct {
 	peer   string
 }
 
+var errDownloadIdle = errors.New("下载长时间没有进展，请检查网络后重试")
+
+// Limit the wait for each network read. A total deadline would break large
+// transfers and slow disks, even while the connection is making progress.
+type timedDownloadBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	limit  time.Duration
+	timer  *time.Timer
+}
+
+func (b *timedDownloadBody) Read(p []byte) (int, error) {
+	if b.timer == nil {
+		b.timer = time.AfterFunc(b.limit, b.cancel)
+	} else {
+		b.timer.Reset(b.limit)
+	}
+	n, err := b.ReadCloser.Read(p)
+	if !b.timer.Stop() {
+		return 0, errDownloadIdle
+	}
+	return n, err
+}
+
 // Only the four existing paired GET routes and the user's current local
 // screenshot are eligible. Never fetch a client-supplied origin or redirect.
 func (a *App) downloadSource(ctx context.Context, raw string) (downloadSource, error) {
@@ -70,7 +94,7 @@ func (a *App) downloadSource(ctx context.Context, raw string) (downloadSource, e
 }
 
 func publishUnique(dir, tmp, name string) (string, error) {
-	safe := archiveName(Item{Name: name}, map[string]bool{})
+	safe := portableName(name)
 	if !filepath.IsLocal(safe) || safe == "." || safe != filepath.Base(safe) {
 		return "", errors.New("文件名无效")
 	}
@@ -120,6 +144,9 @@ func (a *App) writeDownload(ctx context.Context, dir string, src downloadSource,
 		}
 		if readErr == io.EOF {
 			break
+		}
+		if readErr == errDownloadIdle {
+			return "", readErr
 		}
 		if readErr != nil {
 			return "", errors.New("下载中断，请重试")
@@ -174,16 +201,21 @@ func (a *App) saveDownload(w http.ResponseWriter, r *http.Request) {
 		fail(w, err.Error(), 400)
 		return
 	}
-	src, err := a.downloadSource(r.Context(), x.Source)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	src, err := a.downloadSource(ctx, x.Source)
 	if err != nil {
 		fail(w, err.Error(), 400)
 		return
 	}
 	defer src.body.Close()
+	if src.peer != "" {
+		src.body = &timedDownloadBody{ReadCloser: src.body, cancel: cancel, limit: 45 * time.Second}
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(w)
 	ctrl := http.NewResponseController(w)
-	name, err := a.writeDownload(r.Context(), dir, src, func(n int64) error {
+	name, err := a.writeDownload(ctx, dir, src, func(n int64) error {
 		if err := enc.Encode(M{"loaded": n, "total": src.length}); err != nil {
 			return err
 		}

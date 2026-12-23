@@ -10,11 +10,11 @@
   <body>
     <aside>
       <div class="brand"><img src="/logo.svg" alt="" />轻渡</div>
-      <nav id="nav"></nav>
+      <nav id="nav" aria-label="主导航"></nav>
       <div class="spacer"></div>
       <div id="usage"></div>
-      <button id="shortcuts" data-act="shortcuts" title="快捷键"></button>
-      <button id="settings" data-act="settings"></button>
+      <button id="shortcuts" aria-label="快捷键" data-act="shortcuts" title="快捷键"></button>
+      <button id="settings" aria-label="设置" data-act="settings"></button>
       <div id="device"></div>
     </aside>
     <main>
@@ -25,12 +25,12 @@
         <button id="show" data-act="show" hidden>大屏模式</button>
         <button id="connection" data-act="pair">连接设备</button>
       </header>
-      <div id="notice" hidden></div>
+      <div id="notice" role="status" hidden></div>
       <div id="sharing" hidden></div>
       <section id="page"></section>
     </main>
     <div id="drop" hidden>松开即可发送文件</div>
-    <dialog id="modal"><div id="box"></div></dialog>
+    <dialog id="modal" aria-labelledby="dialogTitle"><div id="box"></div></dialog>
     <div id="uploads" hidden></div>
     <div id="toast" role="status" hidden></div>
     <input type="file" id="files" multiple hidden />

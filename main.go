@@ -36,6 +36,8 @@ import (
 var files embed.FS
 
 const port = "47826"
+const appVersion = "1.7.0"
+const clientName = "Qingdu-" + appVersion + ".exe"
 
 type Item struct {
 	UploadID string `json:",omitempty"`
@@ -54,6 +56,7 @@ type Config struct {
 type Request struct {
 	Name, Address, Code string
 	Pin                 string `json:"-"`
+	Attempt             string `json:"-"`
 }
 type App struct {
 	localStorage
@@ -76,6 +79,8 @@ type App struct {
 	config                                   Config
 	client                                   *http.Transport
 	pending                                  *Request
+	peerVersion                              string
+	discovery                                *net.UDPConn
 	pairing, seen, until                     time.Time
 	mode                                     string
 	tempURL                                  string
@@ -207,7 +212,7 @@ func (a *App) transport(pin string) *http.Transport {
 	// Devices use self-signed certificates. Only the pairing handshake may learn a new pin.
 	return &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 60 * time.Second, MaxIdleConnsPerHost: 8, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{a.cert}, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {
 		if len(cs.PeerCertificates) == 0 || pin != "" && hash(cs.PeerCertificates[0].Raw) != pin {
-			return errors.New("设备身份不符")
+			return errIdentity
 		}
 		return nil
 	}}}
@@ -240,16 +245,43 @@ func (a *App) network(w http.ResponseWriter, r *http.Request) {
 		if len(name) > 120 {
 			name = "Windows"
 		}
-		a.pending = &Request{Name: name, Pin: pin, Address: host, Code: compareCode(a.pin, pin)}
+		attempt := r.Header.Get("X-Qingdu-Attempt")
+		if len(attempt) > 64 {
+			fail(w, "无效配对请求", 400)
+			return
+		}
+		a.pending = &Request{Name: name, Pin: pin, Address: host, Code: compareCode(a.pin, pin), Attempt: attempt}
+		w.Header().Set("X-Qingdu-Remaining", fmt.Sprint(time.Until(a.pairing).Milliseconds()))
 		reply(w, M{"ok": true})
 		return
 	}
-	if pin != a.config.Peer {
+	attempt := r.Header.Get("X-Qingdu-Attempt")
+	if r.URL.Path == "/withdraw" && r.Method == "POST" {
+		if a.matchesAttempt(pin, attempt) {
+			a.pending = nil
+		}
 		a.Unlock()
+		reply(w, true)
+		return
+	}
+	if pin != a.config.Peer {
+		ended := r.URL.Path == "/api/state" && attempt != "" && !a.matchesAttempt(pin, attempt)
+		a.Unlock()
+		if ended {
+			w.Header().Set("X-Qingdu-Pair", "ended")
+			fail(w, "配对已取消或过期，请重新连接", 410)
+			return
+		}
 		fail(w, "等待 Mac 确认配对，或配对已失效", 403)
 		return
 	}
 	a.seen = time.Now()
+	if r.URL.Path == "/api/state" {
+		version := r.Header.Get("X-Qingdu-Version")
+		if len(version) <= 24 {
+			a.peerVersion = version
+		}
+	}
 	a.Unlock()
 	a.api(w, r, "pc", pin)
 }
@@ -257,6 +289,10 @@ func (a *App) connect(w http.ResponseWriter, r *http.Request, addr string) {
 	a.Lock()
 	pin := a.config.Peer
 	a.Unlock()
+	if strings.Contains(addr, ":47827") {
+		fail(w, "这是安装包下载链接。请只填写 Mac 显示的 IP 地址，去掉链接和端口。", 400)
+		return
+	}
 	ip, p, e := net.SplitHostPort(addr)
 	if e != nil {
 		ip = addr
@@ -277,11 +313,22 @@ func (a *App) connect(w http.ResponseWriter, r *http.Request, addr string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, method, "https://"+addr+path, nil)
+	attempt := id()
+	if pin == "" {
+		req.Header.Set("X-Qingdu-Attempt", attempt)
+	}
 	tr := a.transport(pin)
 	defer tr.CloseIdleConnections()
 	res, e := tr.RoundTrip(req)
 	if e != nil {
-		fail(w, "无法连接。请检查 Mac 地址、网络、设备身份及防火墙", 502)
+		switch {
+		case errors.Is(e, errIdentity):
+			fail(w, "此地址的设备与已配对的 Mac 不符。请核对原 Mac 上显示的地址。", 409)
+		case os.IsTimeout(e):
+			fail(w, "连接超时。请检查两端是否在同一局域网或虚拟专网，并检查 Mac 防火墙。", 504)
+		default:
+			fail(w, "连接失败。请确认 Mac 已唤醒、轻渡正在运行，且地址正确。", 502)
+		}
 		return
 	}
 	defer res.Body.Close()
@@ -298,8 +345,12 @@ func (a *App) connect(w http.ResponseWriter, r *http.Request, addr string) {
 		return
 	}
 	if pin == "" {
-		a.pending = &Request{Pin: remotePin, Address: addr, Name: "Mac", Code: compareCode(remotePin, a.pin)}
-		a.pairing = time.Now().Add(3 * time.Minute)
+		a.pending = &Request{Pin: remotePin, Address: addr, Name: "Mac", Code: compareCode(remotePin, a.pin), Attempt: attempt}
+		wait, err := time.ParseDuration(res.Header.Get("X-Qingdu-Remaining") + "ms")
+		if err != nil || wait <= 0 || wait > pairingWindow {
+			wait = pairingWindow
+		}
+		a.pairing = time.Now().Add(wait)
 	} else {
 		oldAddress := a.config.Address
 		a.config.Address = addr
@@ -315,7 +366,7 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 	a.Lock()
 	tr, addr := a.client, a.config.Address
 	var candidate *Request
-	if tr == nil && r.URL.Path == "/api/state" && a.pending != nil && time.Now().Before(a.pairing) {
+	if tr == nil && r.URL.Path == "/api/state" && a.pending != nil && !a.pendingExpired() {
 		candidate = a.pending
 		addr = candidate.Address
 		tr = a.transport(candidate.Pin)
@@ -331,10 +382,24 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 		pr.Out.Header.Del("Cookie")
 		pr.Out.Header.Del("Origin")
 		pr.Out.Header.Del("Referer")
+		pr.Out.Header.Del("X-Qingdu-Attempt")
+		if r.URL.Path == "/api/state" {
+			pr.Out.Header.Set("X-Qingdu-Version", appVersion)
+		}
+		if candidate != nil {
+			pr.Out.Header.Set("X-Qingdu-Attempt", candidate.Attempt)
+		}
 	}, ModifyResponse: func(res *http.Response) error {
 		res.Header.Del("Set-Cookie")
 		if res.Header.Get("Content-Security-Policy") != "" && strings.HasPrefix(res.Header.Get("Content-Type"), "application/pdf") {
 			w.Header().Del("Content-Security-Policy")
+		}
+		if candidate != nil && res.StatusCode == 410 && res.Header.Get("X-Qingdu-Pair") == "ended" {
+			a.Lock()
+			if a.pending == candidate {
+				a.stopPairing()
+			}
+			a.Unlock()
 		}
 		if candidate != nil && res.StatusCode == 200 {
 			a.Lock()
@@ -342,18 +407,23 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 			if candidate != a.pending {
 				return errors.New("配对已取消")
 			}
+			old := a.config
 			a.config.Peer = candidate.Pin
 			a.config.Address = addr
 			if e := a.save(); e != nil {
-				a.config = Config{}
+				a.config = old
 				return e
 			}
-			a.pending = nil
+			a.stopPairing()
 			a.client = a.transport(candidate.Pin)
 		}
 		return nil
-	}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-		fail(w, "连接中断，请检查 Mac 是否在线及地址是否变化", 502)
+	}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		if errors.Is(err, errIdentity) {
+			fail(w, "此地址的设备身份已变化，已停止连接。请核对原 Mac 的地址", 409)
+			return
+		}
+		fail(w, "未能连接 Mac，请确认它已唤醒且轻渡正在运行", 502)
 	}}
 	if r.URL.Path == "/api/video" {
 		proxy.FlushInterval = -1
@@ -430,26 +500,40 @@ func (a *App) local(w http.ResponseWriter, r *http.Request) {
 	if path == "/local" {
 		a.Lock()
 		defer a.Unlock()
-		if a.pending != nil && time.Now().After(a.pairing) {
-			a.pending = nil
+		if a.pending != nil && a.pendingExpired() {
+			a.stopPairing()
 		}
 		name, _ := os.Hostname()
 		info := M{"role": a.role, "name": name, "paired": a.config.Peer != "", "peer": a.config.Name, "address": a.config.Address, "pending": a.pending, "pairing": time.Now().Before(a.pairing), "ips": addresses(), "err": a.lanErr, "dir": a.dir}
 		info["localMode"], info["localUntil"] = a.mode, a.until.UnixMilli()
 		info["options"] = a.options
 		info["prefs"] = a.prefs
+		info["version"] = appVersion
+		if time.Now().Before(a.pairing) {
+			info["pairUntil"] = a.pairing.UnixMilli()
+			info["discoverable"] = a.discovery != nil
+		}
 		info["hotkey"] = a.shotHotkey.Load()
 		if a.shot != nil {
 			info["shot"] = a.shot
 		}
 		if time.Now().Before(a.bootEnd) {
 			info["download"] = a.tempURL
+			info["downloadUntil"] = a.bootEnd.UnixMilli()
 		}
 		reply(w, info)
 		return
 	}
 	if r.Method != "POST" {
 		http.NotFound(w, r)
+		return
+	}
+	if path == "/discover" && a.role == "pc" {
+		reply(w, a.discover(r.Context()))
+		return
+	}
+	if path == "/cancel" {
+		a.cancelPairing(w, r)
 		return
 	}
 	var x struct {
@@ -498,7 +582,7 @@ func (a *App) local(w http.ResponseWriter, r *http.Request) {
 			fail(w, "无法读取客户端", 500)
 			return
 		}
-		if _, err := a.acceptFile("mac", pin, "Qingdu-1.6.0.exe", info.Size(), f); err != nil {
+		if _, err := a.acceptFile("mac", pin, clientName, info.Size(), f); err != nil {
 			fail(w, err.Error(), 500)
 			return
 		}
@@ -518,11 +602,9 @@ func (a *App) local(w http.ResponseWriter, r *http.Request) {
 			fail(w, "已有配对", 409)
 			return
 		}
-		a.pairing = time.Now().Add(3 * time.Minute)
-	case "/cancel":
-		a.pending = nil
-		a.pairing = time.Time{}
-		a.stopDownload()
+		a.startPairing()
+		reply(w, true)
+		return
 	case "/approve":
 		if a.role != "mac" || a.pending == nil || a.pending.Code != x.Code || time.Now().After(a.pairing) {
 			fail(w, "配对已过期", 409)
@@ -530,9 +612,6 @@ func (a *App) local(w http.ResponseWriter, r *http.Request) {
 		}
 		a.config.Peer = a.pending.Pin
 		a.config.Name = a.pending.Name
-		a.pending = nil
-		a.pairing = time.Time{}
-		a.stopDownload()
 	case "/forget":
 		a.forget()
 	case "/unshare":
@@ -546,14 +625,23 @@ func (a *App) local(w http.ResponseWriter, r *http.Request) {
 			fail(w, "无法启动限时下载，请使用发布目录中的 exe 文件", 500)
 			return
 		}
+		reply(w, true)
+		return
 	default:
 		http.NotFound(w, r)
 		return
 	}
 	if a.save() != nil {
 		a.config = old
+		if a.role == "pc" && old.Peer != "" && a.client == nil {
+			a.client = a.transport(old.Peer)
+		}
 		fail(w, "保存失败", 500)
 		return
+	}
+	if path == "/approve" {
+		a.stopPairing()
+		a.stopDownload()
 	}
 	reply(w, true)
 }
@@ -563,10 +651,10 @@ func (a *App) forget() {
 	a.config.Name = ""
 	a.config.Folder = ""
 	a.seen = time.Time{}
+	a.peerVersion = ""
 	a.showID = ""
 	a.viewerUntil = time.Time{}
-	a.pending = nil
-	a.pairing = time.Time{}
+	a.stopPairing()
 	if a.client != nil {
 		a.client.CloseIdleConnections()
 		a.client = nil
@@ -604,7 +692,7 @@ func (a *App) download(ip string) error {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Disposition", `attachment; filename="Qingdu-1.6.0.exe"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+clientName+`"`)
 		http.ServeFile(w, r, file)
 	})}
 	a.boot = s

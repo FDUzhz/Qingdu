@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,8 +48,22 @@ func openDownloadFolder(dir string) error {
 }
 func publishDownload(tmp, dest string) error {
 	// MoveFile does not replace an existing destination.
-	return windows.MoveFile(utf(tmp), utf(dest))
+	return windows.MoveFile(utf(movePath(tmp)), utf(movePath(dest)))
 }
+
+// os.CreateTemp handles long paths itself. MoveFileW also needs the extended
+// path prefix when the chosen folder and suggested filename exceed MAX_PATH.
+func movePath(name string) string {
+	if len(name) < windows.MAX_PATH || !filepath.IsAbs(name) || strings.HasPrefix(name, `\\?\`) || strings.HasPrefix(name, `\\.\`) {
+		return name
+	}
+	name = filepath.Clean(name)
+	if strings.HasPrefix(name, `\\`) {
+		return `\\?\UNC\` + name[2:]
+	}
+	return `\\?\` + name
+}
+
 func markDownload(f *os.File) error {
 	// Keep Windows' normal downloaded-file protection on NTFS.
 	var flags uint32

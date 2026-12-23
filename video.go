@@ -71,7 +71,7 @@ func (a *App) video(w http.ResponseWriter, r *http.Request, role, pin string) {
 		return
 	}
 	a.Lock()
-	if role != "pc" || pin == "" || a.config.Peer != pin || a.mode == "" || !time.Now().Before(a.until) {
+	if role != "pc" || !a.canView(r, role, pin) {
 		a.Unlock()
 		fail(w, "共享已停止", 403)
 		return

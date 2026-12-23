@@ -1,11 +1,25 @@
 // SCStream -> VideoToolbox. Pixel buffers stay on the native side. Only compressed
 // access units cross into Go. Each key frame carries the decoder configuration.
 #import <Cocoa/Cocoa.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 extern void qdVideoPacket(unsigned long long token, void *data, int size, void *config, int configSize,
                           long long timestamp);
+
+// A revoked selection must end the grant, including the JPEG fallback and
+// control channel. Encoder or transport errors may still be retried.
+BOOL qdCaptureRevoked(NSError *error) {
+    if (![error.domain isEqualToString:SCStreamErrorDomain])
+        return NO;
+    if (@available(macOS 15.0, *)) {
+        if (error.code == SCStreamErrorSystemStoppedStream)
+            return YES;
+    }
+    return error.code == SCStreamErrorUserStopped || error.code == SCStreamErrorUserDeclined ||
+           error.code == SCStreamErrorNoCaptureSource;
+}
 
 static void encoded(void *context, void *source, OSStatus err, VTEncodeInfoFlags flags,
                     CMSampleBufferRef sample) {
@@ -106,7 +120,7 @@ static VTCompressionSessionRef makeEncoder(uintptr_t token, int width, int heigh
 
 @implementation QDVideo
 - (void)stream:(SCStream *)s didStopWithError:(NSError *)error {
-    qdVideoPacket(token, NULL, error.code == SCStreamErrorUserStopped ? -1 : 0, NULL, 0, 0);
+    qdVideoPacket(token, NULL, qdCaptureRevoked(error) ? -1 : 0, NULL, 0, 0);
 }
 - (void)scheduleFlush {
     if (flushPending || stopped)
@@ -131,10 +145,14 @@ static VTCompressionSessionRef makeEncoder(uintptr_t token, int width, int heigh
             return;
         NSArray *metadata = (NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         NSNumber *status = metadata.firstObject[SCStreamFrameInfoStatus];
+        if (!CGDisplayIsActive(display)) {
+            qdVideoPacket(token, NULL, -1, NULL, 0, 0);
+            return;
+        }
         if (status && status.integerValue == SCFrameStatusIdle)
             return;
-        if (!CGDisplayIsActive(display) || (status && (status.integerValue == SCFrameStatusBlank ||
-                                                       status.integerValue == SCFrameStatusStopped))) {
+        if (status && (status.integerValue == SCFrameStatusBlank ||
+                       status.integerValue == SCFrameStatusStopped)) {
             qdVideoPacket(token, NULL, 0, NULL, 0, 0);
             return;
         }
@@ -171,12 +189,22 @@ static VTCompressionSessionRef makeEncoder(uintptr_t token, int width, int heigh
 
 #ifndef QD_BENCH
 extern SCContentFilter *copyAuthorizedFilter(CGDirectDisplayID *);
+int qdCanControl(void) {
+    @autoreleasepool {
+        CGDirectDisplayID display;
+        SCContentFilter *filter = [copyAuthorizedFilter(&display) autorelease];
+        return filter && CGDisplayIsActive(display) && AXIsProcessTrusted();
+    }
+}
+
 void *startVideo(unsigned long long token, int maxWidth, int fps, int bitrate) {
     @autoreleasepool {
         CGDirectDisplayID display;
         SCContentFilter *filter = [copyAuthorizedFilter(&display) autorelease];
-        if (!filter || !CGDisplayIsActive(display))
+        if (!filter || !CGDisplayIsActive(display)) {
+            qdVideoPacket(token, NULL, -1, NULL, 0, 0);
             return NULL;
+        }
         QDVideo *v = [QDVideo new];
         v->token = token;
         v->display = display;
@@ -222,7 +250,7 @@ void *startVideo(unsigned long long token, int maxWidth, int fps, int bitrate) {
               }
               [v->stream startCaptureWithCompletionHandler:^(NSError *e) {
                 if (e)
-                    qdVideoPacket(token, NULL, 0, NULL, 0, 0);
+                    qdVideoPacket(token, NULL, qdCaptureRevoked(e) ? -1 : 0, NULL, 0, 0);
               }];
           }
         });

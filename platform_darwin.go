@@ -13,6 +13,7 @@ void clearCapture(void);
 void *startVideo(unsigned long long,int,int,int);
 void stopVideo(void*);
 void* grab(int,int*);
+int qdCanControl(void);
 void sendInput(const char*,int,const char*,double,double,int,int,int,int);
 */
 import "C"
@@ -48,7 +49,8 @@ func enableCapture(control bool) string {
 	}
 	return ""
 }
-func screenshot(quality string) []byte {
+func canControlDesktop() bool { return C.qdCanControl() != 0 }
+func screenshot(quality string) (data []byte, revoked bool) {
 	var n, q C.int
 	switch quality {
 	case "high":
@@ -58,10 +60,10 @@ func screenshot(quality string) []byte {
 	}
 	p := C.grab(q, &n)
 	if p == nil {
-		return nil
+		return nil, n < 0
 	}
 	defer C.free(p)
-	return C.GoBytes(p, n)
+	return C.GoBytes(p, n), false
 }
 
 //export stopSharing

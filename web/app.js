@@ -77,7 +77,9 @@ const nav = {
 $('#nav').innerHTML = Object.entries(nav)
   .map(
     ([k, v]) =>
-      '<button title="' +
+      '<button aria-label="' +
+      v +
+      '" title="' +
       v +
       '" data-act="nav" data-key="' +
       k +
@@ -114,18 +116,45 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.hidden = true), 3900);
 }
+// Keep keyboard navigation on the same action when a live list is refreshed.
+function focusBookmark(container) {
+  const node = document.activeElement;
+  if (!container.contains(node) || node === container) return () => {};
+  const index = [...container.querySelectorAll('.entry')].indexOf(node.closest('.entry'));
+  const { act, key, pref } = node.dataset;
+  return () => {
+    if (node.isConnected && !node.disabled) return;
+    const target = [...container.querySelectorAll('button,a,input,select,textarea')].find(
+      (el) =>
+        (act && el.dataset.act === act && el.dataset.key === key) ||
+        (node.id && el.id === node.id) ||
+        (pref && el.dataset.pref === pref) ||
+        (node.tagName === 'A' && el.href === node.href),
+    );
+    const rows = container.querySelectorAll('.entry-main');
+    (
+      target ||
+      (index >= 0 && rows[Math.min(index, rows.length - 1)]) ||
+      container.querySelector('#search,button')
+    )?.focus({ preventScroll: true });
+  };
+}
+let restoreOpener;
 function openBox(type, title, html, wide = false) {
+  const restore = focusBookmark(box);
+  if (!modal.open) restoreOpener = focusBookmark(document.body);
   dialog = type;
   $('#toast').hidden = true;
   modal.className = wide ? 'wide' : '';
   box.innerHTML =
-    '<div class="bar"><h2 class="ell">' +
+    '<div class="bar"><h2 class="ell" id="dialogTitle">' +
     esc(title) +
     '</h2>' +
     tool('close', 'close', '关闭') +
     '</div>' +
     html;
   if (!modal.open) modal.showModal();
+  else restore();
 }
 function closeBox() {
   if (dialog === 'shot') discardShot();
@@ -135,6 +164,8 @@ function closeBox() {
   if (wasJobs) refreshJobs();
   modal.close();
   box.innerHTML = '';
+  restoreOpener?.();
+  restoreOpener = undefined;
 }
 modal.addEventListener('cancel', (e) => {
   e.preventDefault();
@@ -178,7 +209,7 @@ function empty(k, t, d = '') {
 }
 function notice(s) {
   $('#notice').hidden = !s;
-  $('#notice').textContent = s;
+  if ($('#notice').textContent !== (s || '')) $('#notice').textContent = s || '';
 }
 let presenting = false,
   shownID = '',
@@ -212,6 +243,7 @@ function sync() {
 }
 async function refresh() {
   try {
+    const previousPending = local.pending;
     const lastOptions = JSON.stringify(local.options);
     local = await api('/local');
     const optionsChanged = lastOptions !== JSON.stringify(local.options);
@@ -222,7 +254,7 @@ async function refresh() {
     }
     if (!prev && !mac) {
       // Files and the screenshot controls must be usable while the Mac is offline.
-      if (view === 'transfer') render();
+      if (view === 'transfer') render(true);
       if (local.paired) notice('正在连接 Mac…');
       requestAnimationFrame(() => requestAnimationFrame(() => post('/ready').catch(() => {})));
     }
@@ -243,7 +275,8 @@ async function refresh() {
         if (!mac && !local.paired) local = await api('/local');
       } catch (e) {
         state = {};
-        if (local.paired) msg = e.message + '。可在「连接设备」中更新地址。';
+        if (!mac && local.pending) local = await api('/local');
+        if (local.paired) msg = e.message + '。正在自动重试。';
       }
     } else state = {};
     if (!mac) {
@@ -252,8 +285,11 @@ async function refresh() {
     }
     connected = nextConnected;
     online = !!state.online;
-    if (!mac && !connected && !local.paired && !local.pending)
-      msg = '点击「连接设备」，输入 Mac 上显示的地址，完成首次配对。';
+    if (!local.pending) shownRequest = '';
+    const ended = previousPending && !local.pending && !local.paired && !cancelling;
+    if (!connected && dialog === 'compose')
+      draftStatus('连接暂时中断。文字已保留，恢复连接后可重试。');
+    else if (dialog === 'compose' && $('#draftStatus')?.dataset.offline) draftStatus('');
     notice(msg);
     $('#show').hidden = mac || !connected || (view === 'remote' && !!$('#viewer'));
     $('#show').innerHTML = icon('expand') + '大屏模式';
@@ -292,18 +328,18 @@ async function refresh() {
         '</small></div>';
       $('#connection').innerHTML = online
         ? '<span class="dot green"></span>' + esc(mac ? 'Windows 已连接' : 'Mac 已连接')
-        : local.paired && mac
-          ? '<span class="dot"></span>Windows 离线'
+        : local.paired
+          ? '<span class="dot"></span>' + (mac ? 'Windows' : 'Mac') + ' 离线'
           : icon('add') + (local.pending ? '核对配对码' : '连接设备');
-      if (dialog === 'pair' && (document.activeElement?.id !== 'address' || local.pending))
-        pairBox();
-      if (local.pending && mac && !modal.open) pairBox();
+      if (dialog === 'pair' && (mac || local.pending || previousPending)) pairBox();
       if (dialog === 'pair' && !mac && connected && online !== was) {
         closeBox();
         toast('已连接到 Mac');
       }
       prevLocal = loc;
     }
+    if (ended) pairFeedback('对方已取消配对或配对已过期，请重新连接。');
+    if (local.pending && mac && !modal.open && shownRequest !== local.pending.Code) pairBox();
     if (optionsChanged && prev && view === 'settings') settingsPage();
     if (data !== prev || optionsChanged) {
       if (
@@ -322,6 +358,9 @@ async function refresh() {
       if ((!connected || !desktopSession().mode) && $('#viewer')) stopViewer();
       if (
         !prev ||
+        (view === 'transfer' && (old[1] !== local.paired || (!mac && old[4] !== connected))) ||
+        (view === 'settings' &&
+          (old[0].online !== state.online || old[0].peerVersion !== state.peerVersion)) ||
         (['settings', 'remote'].includes(view) &&
           JSON.stringify([
             old[0].mode,
@@ -378,23 +417,47 @@ function navigate(v) {
   render();
   window.scrollTo(0, 0);
 }
-function render() {
-  document
-    .querySelectorAll('nav button,#settings')
-    .forEach((b) => b.classList.toggle('selected', (b.dataset.key || 'settings') === view));
+function render(loading = false) {
+  document.querySelectorAll('nav button,#settings').forEach((b) => {
+    const active = (b.dataset.key || 'settings') === view;
+    b.classList.toggle('selected', active);
+    if (active) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
   $('#title').textContent = nav[view] || '设置';
   if (view === 'folder') return folderPage();
   if (view === 'remote') return remotePage();
   if (view === 'settings') return settingsPage();
   const cmd = mac ? '⌘' : 'Ctrl';
 
-  const hero =
-    '<div class="hero"><div class="hero-copy"><h2>拖放文件到这里</h2><p>按 <kbd>' +
-    cmd +
-    ' V</kbd> 粘贴截图、文字或链接</p><div class="actions">' +
-    button('files', '选择文件', 'folder', 'primary') +
-    button('compose', '发送文本', 'text') +
-    '</div></div><img draggable="false" alt="Mac 与 Windows 互传" src="/art.svg"></div>';
+  const hero = !local.paired
+    ? '<div class="hero welcome"><div class="hero-copy"><h2>' +
+      (mac ? '连接你的 Windows 电脑' : '连接你的 Mac') +
+      '</h2><p>' +
+      (mac
+        ? '配对后就能互传文件、共享剪贴板，或在大屏上查看 Mac。'
+        : '先在 Mac 打开轻渡，点击「连接设备」，再查找附近的 Mac。') +
+      '</p><div class="actions">' +
+      button(mac ? 'pair' : 'pairSearch', mac ? '开始配对' : '查找 Mac', 'add', 'primary') +
+      (mac ? button('recoverClient', '获取 Windows 端', 'download') : '') +
+      '</div></div><img draggable="false" alt="" src="/art.svg"></div>' +
+      (mac
+        ? '<div class="staging bar"><span class="grow">先保存到本机，配对后再查看</span>' +
+          button('files', '选择文件', 'folder', 'plain accent') +
+          button('compose', '发送文本', 'text', 'plain accent') +
+          '</div>'
+        : '')
+    : !mac && !connected && !loading
+      ? '<div class="hero welcome"><div class="hero-copy"><h2>暂时连不上 Mac</h2><p>配对仍然保留。你可以先截图、写草稿，或检查 Mac 的地址。</p><div class="actions">' +
+        button('diagnose', '检查连接', 'refresh', 'primary') +
+        button('compose', '写草稿', 'text') +
+        '</div></div><img draggable="false" src="/art.svg" alt=""></div>'
+      : '<div class="hero"><div class="hero-copy"><h2>拖放文件到这里</h2><p>按 <kbd>' +
+        cmd +
+        ' V</kbd> 粘贴截图、文字或链接</p><div class="actions">' +
+        button('files', '选择文件', 'folder', 'primary') +
+        button('compose', '发送文本', 'text') +
+        '</div></div><img draggable="false" alt="Mac 与 Windows 互传" src="/art.svg"></div>';
   let clip =
     '<div class="panel"><h3>跨设备粘贴</h3><p>在任意应用复制后，回到这里按 ' +
     cmd +
@@ -447,7 +510,7 @@ function row(it) {
   const detail = it.Dir ? '文件夹' : it.Text ? (k === 'link' ? '链接' : '文本') : size(it.Size);
   const direction = it.ID ? (it.From === local.role ? '已发送' : '已接收') : '';
   const mark = choosing ? '<span class="check"></span>' : '';
-  const attributes = choosing ? 'role="checkbox" aria-checked="' + checked + '"' : 'role="button"';
+  const attributes = choosing ? 'role="checkbox" aria-checked="' + checked + '"' : '';
   const label =
     '<div class="grow"><div class="ell" title="' +
     esc(title.slice(0, 300)) +
@@ -468,9 +531,9 @@ function row(it) {
   return (
     '<div class="row entry ' +
     (choosing && checked ? 'picked' : '') +
-    '" ' +
+    '"><button class="entry-main" ' +
     attributes +
-    ' tabindex="0" data-act="' +
+    ' data-act="' +
     (choosing ? 'toggleItem' : 'preview') +
     '" data-key="' +
     esc(key) +
@@ -481,7 +544,7 @@ function row(it) {
     badge +
     '<span class="rowtime">' +
     time(it.Time) +
-    '</span>' +
+    '</span></button>' +
     (choosing
       ? ''
       : '<div class="actions">' +
@@ -561,8 +624,53 @@ async function preview(it, theater = false) {
 }
 const tailLink =
   '<a target="_blank" rel="noopener" href="https://tailscale.com/download">下载 Tailscale ↗</a>';
+let lastAddress = '',
+  shownRequest = '',
+  cancelling = false;
+function pairFeedback(message) {
+  const target = $('#pairError');
+  if (!target) return toast(message);
+  target.textContent = message;
+  target.hidden = !message;
+}
+function pairTimer(field) {
+  return '<span class="countdown" data-deadline="' + field + '"></span>';
+}
+function updateCountdown() {
+  for (const node of box.querySelectorAll('[data-deadline]')) {
+    const seconds = Math.max(
+      0,
+      Math.ceil(((local[node.dataset.deadline] || 0) - Date.now()) / 1000),
+    );
+    const value = seconds
+      ? Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+      : !mac && local.pending
+        ? '正在确认结果…'
+        : '已过期';
+    if (node.textContent !== value) node.textContent = value;
+  }
+}
+setInterval(updateCountdown, 1000);
+async function findMac() {
+  const list = $('#nearby');
+  if (!list || list.getAttribute('aria-busy') === 'true') return;
+  list.setAttribute('aria-busy', 'true');
+  list.textContent = '正在查找同一局域网中的 Mac…';
+  try {
+    const found = await post('/discover');
+    if (!list.isConnected) return;
+    list.innerHTML = found.length
+      ? '<small>选择 Mac 的地址，连接后请核对配对码。</small>' +
+        found.map((ip) => button('useAddress', esc(ip), 'mac', 'found', ip)).join('')
+      : '未找到设备。请确认 Mac 已开启配对，也可以手动填写下方地址。';
+  } finally {
+    list.removeAttribute('aria-busy');
+  }
+}
 function pairBox() {
   let s = '';
+  if (local.pending) shownRequest = local.pending.Code;
+  const detailsOpen = dialog === 'pair' && $('#installer')?.open;
   if (local.pending)
     s =
       '<p class="desc">请确认两台设备上的配对码完全一致。' +
@@ -571,8 +679,10 @@ function pairBox() {
         : '一致后请在 Mac 上允许配对。') +
       '</p><div class="code">' +
       esc(local.pending.Code) +
-      '</div><p class="sub">配对后，Windows 可查看传输历史、收藏及已共享的目录。屏幕与控制需要额外授权。</p><div class="actions">' +
-      button('cancel', '拒绝或取消') +
+      '</div><p class="sub">剩余时间 ' +
+      pairTimer('pairUntil') +
+      '</p><p class="sub">配对后，Windows 可查看传输历史、收藏及已共享的目录。屏幕与控制需要额外授权。</p><div class="actions">' +
+      button('cancel', mac ? '拒绝配对' : '取消请求') +
       (mac ? button('approve', '允许配对', '', 'primary', local.pending.Code) : '') +
       '</div>';
   else if (mac) {
@@ -580,7 +690,11 @@ function pairBox() {
       '<p class="desc">' +
       (local.paired
         ? '在 Windows 连接窗口可切换到下方任一可达地址。'
-        : '在 Windows 上运行 Qingdu.exe，输入下方地址，然后核对两端的配对码。') +
+        : local.pairing && local.discoverable
+          ? '在 Windows 打开轻渡，点击「查找 Mac」，选择下方地址并核对配对码。'
+          : local.pairing
+            ? '自动查找暂不可用。请在 Windows 端手动填写下方地址。'
+            : '在 Windows 打开轻渡后，点击下方「开启配对」。') +
       '</p>';
     s +=
       (local.ips || [])
@@ -599,21 +713,27 @@ function pairBox() {
       s +=
         '<div class="bar" style="margin-top:12px">' +
         (local.pairing
-          ? '<span class="sub grow"><i class="dot green"></i>等待连接 · 开放 3 分钟</span>' +
+          ? '<span class="sub grow"><i class="dot green"></i>等待连接 · ' +
+            pairTimer('pairUntil') +
+            '</span>' +
             button('cancel', '停止配对')
           : button('pair', '开启配对', '', 'primary')) +
         '</div>';
     if (local.ips?.length)
       s +=
-        '<details ' +
-        (local.download ? 'open' : '') +
-        '><summary>从浏览器下载 Windows 1.6.0</summary><p class="desc">可用 U 盘拷贝 Qingdu.exe，或在可信家庭网络临时提供安装包。此 HTTP 链接未加密，仅包含程序，请勿在公共网络使用。</p>' +
+        '<details id="installer" ' +
+        (local.download || detailsOpen ? 'open' : '') +
+        '><summary>从浏览器下载 Windows ' +
+        esc(local.version) +
+        '</summary><p class="desc">可用 U 盘拷贝 Qingdu.exe，或在可信家庭网络临时提供安装包。此 HTTP 链接未加密，仅包含程序，请勿在公共网络使用。</p>' +
         (local.download
           ? '<div class="ip wrap">' +
             esc(local.download) +
-            '</div><small>在 Windows 浏览器输入此地址，5 分钟内有效。</small>' +
+            '</div><small>在 Windows 浏览器输入完整链接 · ' +
+            pairTimer('downloadUntil') +
+            '</small>' +
             button('cancel', '停止下载与配对', '', 'plain')
-          : '<div class="bar"><select id="ip">' +
+          : '<div class="bar"><select id="ip" aria-label="下载地址所用的网络">' +
             local.ips.map((ip) => '<option>' + esc(ip) + '</option>').join('') +
             '</select>' +
             button('installer', '生成下载地址') +
@@ -621,8 +741,13 @@ function pairBox() {
         '</details>';
   } else
     s =
-      '<p class="desc">打开 Mac 上的轻渡，点击「连接设备」，在下方输入 Mac 的 IPv4 地址。</p><input id="address" placeholder="例如 192.168.1.20" value="' +
-      esc(local.address?.split(':')[0]) +
+      (local.paired
+        ? '<p class="desc">请填写已配对的 Mac 上显示的地址。设备身份会自动核验。</p>'
+        : '<p class="desc">在 Mac 上点击「开始配对」。若两台电脑在同一局域网，可以直接查找。</p>' +
+          button('discover', '查找附近的 Mac', 'search') +
+          '<div id="nearby" class="sub" role="status"></div>') +
+      '<label for="address">Mac 的 IPv4 地址</label><input id="address" autocomplete="off" spellcheck="false" placeholder="例如 192.168.1.20" value="' +
+      esc(local.paired ? local.address?.split(':')[0] : lastAddress) +
       '"><div class="actions">' +
       button('connect', local.paired ? '更新地址并连接' : '请求配对', '', 'primary') +
       '</div>';
@@ -631,9 +756,103 @@ function pairBox() {
       '<details><summary>异地连接</summary><p class="desc">两端安装 Tailscale，登录同一个私人网络，填写 Mac 的 100.x 地址。请保持 Mac 唤醒且轻渡运行。无需配置公网端口。</p>' +
       tailLink +
       '</details>';
+  s += '<div id="pairError" role="alert" class="tip" hidden></div>';
   openBox('pair', local.pending ? '核对配对码' : mac ? '连接 Windows' : '连接 Mac', s);
+  updateCountdown();
+  if (!mac && !local.pending) $('#address').focus();
+}
+async function diagnose() {
+  openBox(
+    'diagnostics',
+    '连接检查',
+    '<div id="checks" role="status">正在检查本机和配对状态…</div><div class="actions">' +
+      button('diagnose', '重新检查', 'refresh') +
+      button(
+        'pair',
+        !local.paired ? '连接设备' : mac ? '查看本机地址' : '更新 Mac 地址',
+        'link',
+        'primary',
+      ) +
+      '</div>',
+  );
+  const node = $('#checks');
+  const status = (title, detail, ok) =>
+    '<div class="check-result"><b><i class="dot ' +
+    (ok ? 'green' : '') +
+    '"></i>' +
+    esc(title) +
+    '</b><small>' +
+    esc(detail) +
+    '</small></div>';
+  try {
+    const info = await api('/local');
+    const other = mac ? 'Windows' : 'Mac';
+    let html = status(
+      (mac ? 'Mac' : 'Windows') + ' · 轻渡 ' + info.version,
+      info.err || '本机服务运行正常',
+      !info.err,
+    );
+    const ips = info.ips || [];
+    html += status(
+      '本机网络',
+      ips.length ? ips.join(' · ') : '未找到局域网或虚拟专网地址，请检查 Wi-Fi、网线或 Tailscale。',
+      ips.length,
+    );
+    html += status(
+      '配对记录',
+      info.paired
+        ? mac
+          ? info.peer || 'Windows'
+          : info.address
+        : '尚未配对。先在 Mac 开始配对，再在 Windows 查找 Mac。',
+      info.paired,
+    );
+    if (info.paired) {
+      if (!mac) {
+        node.innerHTML = html + '<div class="check-result">正在核对 Mac 身份与连接…</div>';
+        const start = performance.now();
+        try {
+          const res = await fetch('/api/ping', { signal: AbortSignal.timeout(6000) });
+          const result = await res.json();
+          if (!res.ok || result !== true) throw Error(result.error || 'Mac 未响应');
+          html += status(
+            'Mac 已响应',
+            '本次请求往返约 ' + Math.max(1, Math.round(performance.now() - start)) + ' 毫秒。',
+            true,
+          );
+          if (!connected) sync();
+        } catch (error) {
+          html += status(
+            '未能确认 Mac 连接',
+            (error.name === 'TimeoutError' ? '连接超时' : error.message) +
+              '。请核对 Mac 的地址，异地使用时确认两端均已加入同一虚拟专网。',
+            false,
+          );
+        }
+      } else {
+        const result = await api('/api/state?rev=' + encodeURIComponent(state.revision || ''));
+        html += status(
+          'Windows 连接',
+          result.online
+            ? '最近 15 秒内收到已配对设备的请求。'
+            : '最近 15 秒未收到请求。请打开 Windows 端，确认连接地址仍与这台 Mac 一致。',
+          result.online,
+        );
+      }
+      if (online && state.peerVersion)
+        html += status(
+          other + ' · 轻渡 ' + state.peerVersion,
+          state.peerVersion === info.version ? '两端版本一致。' : '建议两端使用相同版本。',
+          state.peerVersion === info.version,
+        );
+    }
+    node.innerHTML = html;
+  } catch {
+    node.textContent = '无法连接本机轻渡服务，请退出应用后重新打开。';
+  }
 }
 function settingsPage() {
+  const restore = focusBookmark(page);
   page.innerHTML =
     '<div class="panel"><h3>配对设备</h3><p>' +
     (local.paired
@@ -641,7 +860,10 @@ function settingsPage() {
       : '尚未配对') +
     '</p><div class="bar">' +
     button('pair', local.paired ? '连接详情' : '连接设备', 'add', 'primary') +
-    (mac && local.paired ? button('sendClient', '发送 Windows 1.6.0 更新包', 'send') : '') +
+    button('diagnose', '检查连接', 'refresh') +
+    (mac && local.paired
+      ? button('sendClient', '发送 Windows ' + esc(local.version) + ' 更新包', 'send')
+      : '') +
     (mac && local.paired
       ? button('recoverClient', 'Windows 端打不开？', 'download', 'plain accent')
       : '') +
@@ -653,7 +875,10 @@ function settingsPage() {
     tailLink +
     '</div><div class="panel"><h3>本地数据</h3><p>文件副本和消息记录保存在 Mac 上。解除配对会保留历史，新配对的设备也能看到这些记录。已下载的文件保存在本机。</p><small class="wrap">本机数据目录　' +
     esc(local.dir) +
-    '</small></div><small>轻渡 1.6.0 · 设备间 TLS 加密传输 · <a download href="/notices.txt">第三方许可</a></small>';
+    '</small></div><small>轻渡 ' +
+    esc(local.version) +
+    ' · 设备间 TLS 加密传输 · <a download href="/notices.txt">第三方许可</a></small>';
+  restore();
 }
 async function folderPage() {
   let root = state.folder;
@@ -717,11 +942,9 @@ async function folderPage() {
   }
 }
 let disposeDesktop,
-  inputQueue = [],
-  sending = false,
+  inputSession,
   control = false;
-let selectedHost = '',
-  inputURL = '';
+let selectedHost = '';
 function desktopSession() {
   const host = state.reverseMode ? 'pc' : state.mode ? 'mac' : selectedHost || local.role;
   const reverse = host === 'pc';
@@ -800,7 +1023,8 @@ function remotePage() {
       ' 控制 ' +
       target +
       '，选择「投屏与键鼠控制」并开始授权。完成后，这里会出现「打开大屏」。';
-    if (reverse) actions = button('sendClient', '发送 Windows 1.6.0 更新包', 'send');
+    if (reverse)
+      actions = button('sendClient', '发送 Windows ' + esc(local.version) + ' 更新包', 'send');
   }
   const tip = here
     ? (reverse
@@ -829,37 +1053,69 @@ function stopViewer() {
   if (dialog === 'remoteText') closeBox();
   disposeDesktop?.();
   disposeDesktop = null;
-  if (control) {
-    inputQueue = [];
-    sendInput({ Kind: 'release' });
-  }
+  inputSession = null;
   control = false;
 }
-async function sendInput(ev) {
-  if (!control) return;
-  if (ev.Kind === 'move' && inputQueue.at(-1)?.Kind === 'move') inputQueue.pop();
-  if (inputQueue.length > 120 && ev.Kind !== 'release' && ev.Kind !== 'up') return;
-  inputQueue.push({ url: inputURL, Kind: ev.Kind, ev });
-  if (sending) return;
-  sending = true;
+async function postInput(session, ev) {
+  const controller = (session.pending = new AbortController());
+  const timeout = setTimeout(
+    () => controller.abort(Error('网络延迟过高，已取消未执行的操作')),
+    2000,
+  );
   try {
-    while (inputQueue.length) {
-      const item = inputQueue.shift();
-      await post(item.url, item.ev);
+    const res = await fetch(session.url, {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({ ...ev, GrantUntil: session.grant }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw Error(data.error || '无法发送操作');
+    }
+  } finally {
+    clearTimeout(timeout);
+    session.pending = null;
+  }
+}
+async function sendInput(ev) {
+  if (!control || inputSession.recovering) return;
+  const session = inputSession;
+  const queue = session.queue;
+  if (ev.Kind === 'move' && queue.at(-1)?.ev.Kind === 'move') queue.pop();
+  if (queue.length >= 120) {
+    queue.length = 0;
+    ev = { Kind: 'release' };
+    toast('输入积压，已取消未执行的操作');
+  }
+  queue.push({ ev, at: performance.now() });
+  if (session.sending) return;
+  session.sending = true;
+  try {
+    while (queue.length) {
+      const item = queue.shift();
+      if (performance.now() - item.at > 2000) throw Error('操作已超时');
+      await postInput(session, item.ev);
     }
   } catch (e) {
-    inputQueue = [];
-    toast(e.message);
+    queue.length = 0;
+    if (session === inputSession && e.name !== 'AbortError') toast(e.message);
+    session.recovering = true;
+    await postInput(session, { Kind: 'release' }).catch(() => {});
+    session.recovering = false;
   } finally {
-    sending = false;
+    session.sending = false;
   }
 }
 function watch() {
   $('#show').hidden = true;
-  const { here, mode } = desktopSession();
+  const { here, mode, until } = desktopSession();
   if (here || !mode || $('#viewer')) return;
   const key = mac ? encodeURIComponent(state.reverseID) : '';
-  inputURL = mac ? '/reverse/input?id=' + key : '/api/input';
+  inputSession = {
+    url: mac ? '/reverse/input?id=' + key : '/api/input',
+    grant: mac ? undefined : until,
+    queue: [],
+  };
   $('.directions').hidden = true;
   $('.remote-panel').hidden = true;
 
@@ -884,11 +1140,13 @@ function watch() {
     $('#zoom'),
     () => {
       if (control) {
-        inputQueue = [];
+        inputSession.queue.length = 0;
+        inputSession.pending?.abort();
         sendInput({ Kind: 'release' });
       }
     },
     key,
+    inputSession.grant,
   );
   const flags = (e) => (e.ctrlKey || e.metaKey ? 1 : 0) + (e.shiftKey ? 2 : 0) + (e.altKey ? 4 : 0);
   if (control) {
@@ -902,6 +1160,7 @@ function watch() {
         X: clamp((e.clientX - r.x) / r.width),
         Y: clamp((e.clientY - r.y) / r.height),
         Button: e.button === 2 ? 2 : 0,
+        Buttons: kind === 'move' ? e.buttons : undefined,
         Flags: flags(e),
         Clicks: Math.min(e.detail || 1, 3),
       });
@@ -931,17 +1190,41 @@ function watch() {
     };
   }
 }
+let draft = '';
+function draftStatus(message, offline = true) {
+  const target = $('#draftStatus');
+  if (!target) return;
+  target.toggleAttribute('hidden', !message);
+  if (target.textContent !== message) target.textContent = message;
+  if (offline && message) target.dataset.offline = '1';
+  else delete target.dataset.offline;
+}
 function needConnection() {
   if (connected) return true;
   pairBox();
   return false;
 }
 async function sendText(text) {
+  const field = $('#message');
+  if (!text.trim()) return field ? draftStatus('请输入要发送的内容。', false) : toast('内容为空');
+  if (field && !connected) return draftStatus('连接暂时中断。文字已保留，恢复连接后可重试。');
   if (!needConnection()) return;
-  await post('/api/text', { Text: text });
-  closeBox();
+  if (field) field.readOnly = true;
+  try {
+    await post('/api/text', { Text: text });
+    if (field && draft === text) draft = '';
+    if (field?.isConnected) closeBox();
+  } finally {
+    if (field) field.readOnly = false;
+  }
   await sync();
-  toast(mac && !online ? '已保存，Windows 连接后可查看' : '已发送');
+  toast(
+    mac && !local.paired
+      ? '文字已存入这台 Mac，配对后可在 Windows 查看'
+      : mac && !online
+        ? '已保存，Windows 连接后可查看'
+        : '已发送',
+  );
 }
 async function copyItem(it) {
   if (it.Text) await navigator.clipboard.writeText(it.Text);
@@ -1104,6 +1387,14 @@ async function act(name, key, btn) {
     case 'tab':
       tab = key;
       return updateFilters();
+    case 'diagnose':
+      return diagnose();
+    case 'pairSearch':
+      pairBox();
+      if (!local.pending) return findMac();
+      return;
+    case 'discover':
+      return findMac();
     case 'pair':
       if (mac && !local.paired && !local.pairing) {
         await post('/pair');
@@ -1112,31 +1403,51 @@ async function act(name, key, btn) {
       return pairBox();
     case 'recoverClient':
       pairBox();
-      if ($('#box details')) $('#box details').open = true;
+      if ($('#installer')) $('#installer').open = true;
       return;
     case 'sendClient':
       await post('/send-client');
-      toast('已发送到传输台，请在 Windows 下载并运行 Qingdu-1.6.0.exe');
+      toast('已发送到传输台，请在 Windows 下载并运行 Qingdu-' + local.version + '.exe');
       break;
     case 'installer':
       await post('/installer', { Address: $('#ip').value });
       await sync();
       return pairBox();
     case 'cancel':
-      await post('/cancel');
-      closeBox();
-      break;
+      cancelling = true;
+      try {
+        await post('/cancel');
+        if (dialog === 'pair') closeBox();
+        await sync();
+      } finally {
+        cancelling = false;
+      }
+      return;
     case 'approve':
       await post('/approve', { Code: key });
       closeBox();
       toast('配对成功');
       break;
-    case 'connect':
-      await post('/connect', { Address: $('#address').value });
-      closeBox();
-      await sync();
-      if (local.pending) pairBox();
+    case 'useAddress':
+    case 'connect': {
+      const input = $('#address');
+      if (!input || input.readOnly) return;
+      if (name === 'useAddress') input.value = key;
+      lastAddress = input.value.trim();
+      input.readOnly = true;
+      pairFeedback('正在连接 Mac…');
+      try {
+        await post('/connect', { Address: lastAddress });
+        await sync();
+        if (local.paired && dialog === 'pair') {
+          closeBox();
+          toast('已更新 Mac 地址');
+        }
+      } finally {
+        input.readOnly = false;
+      }
       return;
+    }
     case 'forget':
       return openBox(
         'forget',
@@ -1155,6 +1466,7 @@ async function act(name, key, btn) {
     case 'confirmForget':
       if (!mac && connected) await post('/api/unpair');
       await post('/forget');
+      draft = lastAddress = '';
       closeBox();
       break;
     case 'files':
@@ -1213,15 +1525,28 @@ async function act(name, key, btn) {
     case 'batchDelete':
       return submitBatch('delete', key.split(','));
     case 'compose':
-      if (!needConnection()) return;
+      if (!local.paired && !mac) return pairBox();
       openBox(
         'compose',
         '发送文本',
-        '<textarea id="message" placeholder="输入文字或粘贴链接…"></textarea><div class="actions">' +
+        '<textarea id="message" aria-label="待发送的文本" placeholder="输入文字或粘贴链接…"></textarea><small>本次运行期间保留未发送的草稿</small><div id="draftStatus" role="status" class="tip" hidden></div><div class="actions">' +
+          button('discardDraft', '清空草稿', '', 'plain') +
           button('send', '发送', 'send', 'primary') +
           '</div>',
       );
+      $('#message').value = draft;
+      $('#message').oninput = (e) => {
+        draft = e.target.value;
+        if (connected) draftStatus('');
+      };
+      if (!connected) draftStatus('连接暂时中断。文字已保留，恢复连接后可重试。');
       $('#message').focus();
+      return;
+    case 'discardDraft':
+      if (!$('#message').readOnly) {
+        $('#message').value = draft = '';
+        $('#message').focus();
+      }
       return;
     case 'send':
       return sendText($('#message').value);
@@ -1335,21 +1660,21 @@ document.addEventListener('click', async (e) => {
     return;
   }
   let btn = e.target.closest('[data-act]');
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || btn.getAttribute('aria-busy') === 'true') return;
   try {
-    if (btn.tagName === 'BUTTON') btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
     await act(btn.dataset.act, btn.dataset.key, btn);
   } catch (e) {
-    toast(e.message || '操作失败');
+    const error = e.message || '操作失败';
+    if (dialog === 'pair') pairFeedback(error);
+    else if (dialog === 'compose') draftStatus(error, false);
+    else toast(error);
   } finally {
-    btn.disabled = false;
+    btn.removeAttribute('aria-busy');
   }
 });
 document.addEventListener('keydown', (e) => {
-  if (['Enter', ' '].includes(e.key) && e.target.classList.contains('entry')) {
-    e.preventDefault();
-    e.target.click();
-  }
+  if (e.isComposing) return;
   if (e.key === 'Enter' && e.target.id === 'address') $('[data-act=connect]').click();
   if (e.key === 'Enter' && e.target.id === 'message' && (e.metaKey || e.ctrlKey))
     $('[data-act=send]').click();

@@ -98,32 +98,46 @@ func (a *App) updateBatch(w http.ResponseWriter, r *http.Request, role, pin stri
 }
 
 func archiveName(it Item, used map[string]bool) string {
-	name := strings.TrimRight(cleanName(it.Name), " .")
+	name := it.Name
 	if it.Text != "" {
 		name = "文字-" + time.UnixMilli(it.Time).Format("20060102-150405") + ".txt"
+	}
+	name = portableName(name)
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for n := 2; used[strings.ToLower(name)]; n++ {
+		name = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+	}
+	used[strings.ToLower(name)] = true
+	return name
+}
+
+// ZIP entries and download suggestions must also work on Windows when the
+// sender is a Mac. Leave room for a collision suffix in the destination.
+func portableName(raw string) string {
+	name := strings.TrimRight(cleanName(raw), " .")
+	if len(name) > 222 {
+		ext := path.Ext(name)
+		if len(ext) > 32 {
+			ext = ""
+		}
+		stem := strings.TrimSuffix(name, ext)
+		for len(stem) > 190 {
+			_, width := utf8.DecodeLastRuneInString(stem)
+			stem = stem[:len(stem)-width]
+		}
+		name = strings.TrimRight(stem, " .") + ext
 	}
 	if name == "" {
 		name = "文件"
 	}
 	base, _, _ := strings.Cut(name, ".")
 	switch strings.ToUpper(strings.TrimSpace(base)) {
-	case "CON", "AUX", "PRN", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+	case "CON", "AUX", "PRN", "NUL", "CONIN$", "CONOUT$",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³":
 		name = "_" + name
 	}
-	ext := path.Ext(name)
-	if len(ext) > 32 {
-		ext = ""
-	}
-	stem := strings.TrimSuffix(name, ext)
-	for len(stem) > 190 {
-		_, width := utf8.DecodeLastRuneInString(stem)
-		stem = stem[:len(stem)-width]
-	}
-	name = stem + ext
-	for n := 2; used[strings.ToLower(name)]; n++ {
-		name = fmt.Sprintf("%s (%d)%s", stem, n, ext)
-	}
-	used[strings.ToLower(name)] = true
 	return name
 }
 
@@ -149,6 +163,11 @@ func (a *App) downloadBatch(w http.ResponseWriter, r *http.Request, pin string) 
 			return
 		}
 		defer f.Close()
+		if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() != it.Size {
+			a.Unlock()
+			fail(w, "轻渡中的文件副本不完整，请从源设备重新发送", 409)
+			return
+		}
 		readers[i] = f
 	}
 	a.Unlock()

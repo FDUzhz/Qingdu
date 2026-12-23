@@ -45,13 +45,64 @@ const click = (t, a) =>
   await click(mac, 'pair');
   await mac.locator('.ip').first().waitFor();
   await mac.screenshot({ path: '/private/tmp/qd-pair.png' });
+  await mac
+    .locator('.countdown')
+    .filter({ hasText: /\d+:\d\d/ })
+    .waitFor();
+  await click(pc, 'pairSearch');
+  await click(pc, 'useAddress');
+  assert.equal(await mac.locator('.code').innerText(), await pc.locator('.code').innerText());
+  await click(pc, 'cancel');
+  await mac.locator('.code').waitFor({ state: 'hidden' });
+  await pc.locator('#modal').waitFor({ state: 'hidden' });
   await click(pc, 'pair');
+  await pc.fill('#address', 'http://127.0.0.1:47827/example');
+  await click(pc, 'connect');
+  await pc.locator('#pairError').filter({ hasText: '安装包下载链接' }).waitFor();
   await pc.fill('#address', '127.0.0.1:47836');
+  await click(pc, 'connect');
+  await mac.locator('.code').waitFor();
+  await click(mac, 'cancel');
+  await pc.locator('#pairError').filter({ hasText: '取消配对' }).waitFor();
+  assert.equal(await pc.inputValue('#address'), '127.0.0.1:47836');
+  await mac.locator('#modal').waitFor({ state: 'hidden' });
+  await click(mac, 'pair');
+  await mac.locator('.countdown').waitFor();
+  console.log('Discovery, withdrawal and rejection passed');
   await click(pc, 'connect');
   assert.equal(await mac.locator('.code').innerText(), await pc.locator('.code').innerText());
   await click(mac, 'approve');
   await pc.waitForSelector('dialog', { state: 'hidden' });
   console.log('Paired');
+  await click(pc, 'settings');
+  await click(pc, 'diagnose');
+  await pc.locator('#checks').filter({ hasText: '本次请求往返' }).waitFor();
+  await pc.locator('#checks').filter({ hasText: '两端版本一致' }).waitFor();
+  await click(pc, 'close');
+  await pc.locator('nav [data-key=transfer]').click();
+  await mac.evaluate(() => sync());
+  await click(mac, 'settings');
+  await click(mac, 'diagnose');
+  await mac.locator('#checks').filter({ hasText: '两端版本一致' }).waitFor();
+  await click(mac, 'close');
+  await mac.locator('nav [data-key=transfer]').click();
+  console.log('Connection checks passed');
+  await click(pc, 'compose');
+  await pc.fill('#message', 'draft');
+  await pc.route('**/api/state?*', (r) => r.fulfill({ status: 503, json: { error: '测试断开' } }));
+  await pc.evaluate(() => sync());
+  await click(pc, 'send');
+  await pc.locator('#draftStatus').filter({ hasText: '保留' }).waitFor();
+  assert.equal(await pc.inputValue('#message'), 'draft');
+  await pc.keyboard.press('Escape');
+  await pc.getByText('暂时连不上 Mac').waitFor();
+  await pc.unroute('**/api/state?*');
+  await pc.evaluate(() => sync());
+  await click(pc, 'compose');
+  assert.equal(await pc.inputValue('#message'), 'draft');
+  await click(pc, 'discardDraft');
+  await pc.keyboard.press('Escape');
+  console.log('Offline draft passed');
   await click(pc, 'show');
   await pc.locator('dialog.theater').waitFor();
   await click(mac, 'compose');
@@ -64,9 +115,13 @@ const click = (t, a) =>
     mimeType: 'text/plain',
     buffer: Buffer.from('来自拍档的内容'),
   });
-  await mac.getByText('示例文档.txt', { exact: true }).click();
+  const previewBtn = mac.locator('.entry-main').filter({ hasText: '示例文档.txt' });
+  await previewBtn.focus();
+  await previewBtn.press('Enter');
+  await mac.getByRole('dialog', { name: '示例文档.txt' }).waitFor();
   assert.equal(await mac.locator('pre').innerText(), '来自拍档的内容');
-  await click(mac, 'close');
+  await mac.keyboard.press('Escape');
+  assert(await previewBtn.evaluate((b) => b === document.activeElement));
   await pc.locator('#files').setInputFiles({
     name: 'picture.png',
     mimeType: 'image/png',
@@ -224,6 +279,10 @@ const click = (t, a) =>
     return route.fulfill({ json: true });
   });
   await pc.locator('[data-key=remote]').click();
+  await pc
+    .locator('#remaining')
+    .filter({ hasText: /剩余 \d\d:\d\d:\d\d/ })
+    .waitFor();
   await click(pc, 'watch');
   await pc.waitForFunction(() => document.querySelector('#screen')?.dataset.live === '1');
   await pc.locator('#screen').click();
@@ -372,13 +431,27 @@ const click = (t, a) =>
   await mac.locator('#list').getByText('retry.txt', { exact: true }).waitFor({ state: 'hidden' });
   await click(mac, 'clearFilters');
   await click(mac, 'settings');
+  await mac.locator('[data-pref=TextSize]').selectOption('largest');
+  await mac.waitForFunction(() => document.documentElement.dataset.size === 'largest');
   await mac.locator('[data-pref=Theme]').selectOption('dark');
   await mac.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
   await mac.reload();
   await mac.locator('.hero').waitFor();
   assert.equal(await mac.locator('html').getAttribute('data-theme'), 'dark');
+  assert.equal(await mac.locator('html').getAttribute('data-size'), 'largest');
+  for (const width of [560, 760, 800, 960, 1100]) {
+    await mac.setViewportSize({ width, height: 720 });
+    assert(
+      await mac.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      '页面横向溢出 ' + width,
+    );
+  }
+  await mac.setViewportSize({ width: 1280, height: 850 });
   await mac.screenshot({ path: '/private/tmp/qd-dark.png' });
   await mac.setViewportSize({ width: 850, height: 680 });
+  await mac.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
   await mac.screenshot({ path: '/private/tmp/qd-small.png' });
   await mac.setViewportSize({ width: 1280, height: 850 });
   console.log('batch, retry and preferences passed');
@@ -388,7 +461,7 @@ const click = (t, a) =>
   await click(mac, 'close');
   if (fs.existsSync(path.resolve(path.dirname(process.argv[2]), '../Resources/Qingdu.exe'))) {
     await click(mac, 'sendClient');
-    await pc.getByText('Qingdu-1.6.0.exe', { exact: true }).waitFor();
+    await pc.getByText('Qingdu-1.7.0.exe', { exact: true }).waitFor();
     const [installer] = await Promise.all([
       pc.waitForEvent('download'),
       pc.locator('a[download]').first().click(),

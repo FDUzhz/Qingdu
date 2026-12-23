@@ -466,27 +466,35 @@ int permission(int control) {
         return result;
     }
 }
+extern BOOL qdCaptureRevoked(NSError *);
 void *grab(int high, int *len) {
     @autoreleasepool {
         CGDirectDisplayID d;
         SCContentFilter *filter = [copyAuthorizedFilter(&d) autorelease];
-        if (!filter || !CGDisplayIsActive(d))
+        if (!filter || !CGDisplayIsActive(d)) {
+            *len = -1;
             return NULL;
+        }
         CGRect b = filter.contentRect;
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = high == 2 ? round(filter.contentRect.size.width * filter.pointPixelScale)
                                  : (high ? 1920 : 1280);
         config.height = round(config.width * b.size.height / b.size.width);
         config.showsCursor = YES;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        // The system can complete a screenshot after a display is unplugged
+        // or a request has timed out. The copied block retains this condition
+        // and only hands ownership of a buffer to a still-waiting caller.
+        NSCondition *done = [NSCondition new];
+        __block BOOL finished = NO;
         __block void *bytes = NULL;
         __block int count = 0;
         [SCScreenshotManager
             captureImageWithFilter:filter
                      configuration:config
                  completionHandler:^(CGImageRef im, NSError *e) {
+                   NSMutableData *data = nil;
                    if (im) {
-                       NSMutableData *data = [NSMutableData data];
+                       data = [NSMutableData data];
                        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
                            (CFMutableDataRef)data,
                            high == 2 ? CFSTR("public.png") : CFSTR("public.jpeg"), 1, NULL);
@@ -495,19 +503,33 @@ void *grab(int high, int *len) {
                                dest, im, (CFDictionaryRef) @{
                                    (id)kCGImageDestinationLossyCompressionQuality : @(high ? .90 : .72)
                                });
-                           if (CGImageDestinationFinalize(dest)) {
-                               count = (int)data.length;
-                               bytes = malloc(count);
-                               if (bytes)
-                                   memcpy(bytes, data.bytes, count);
-                           }
+                           if (!CGImageDestinationFinalize(dest))
+                               data = nil;
                            CFRelease(dest);
                        }
                    }
-                   dispatch_semaphore_signal(done);
+                   [done lock];
+                   if (!finished) {
+                       if (qdCaptureRevoked(e))
+                           count = -1;
+                       else if (data.length && data.length <= INT_MAX) {
+                           count = (int)data.length;
+                           bytes = malloc(count);
+                           if (bytes)
+                               memcpy(bytes, data.bytes, count);
+                       }
+                       finished = YES;
+                       [done signal];
+                   }
+                   [done unlock];
                  }];
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-        dispatch_release(done);
+        [done lock];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:high == 2 ? 12 : 4];
+        while (!finished && [done waitUntilDate:deadline]) {
+        }
+        finished = YES;
+        [done unlock];
+        [done release];
         [config release];
         *len = count;
         return bytes;

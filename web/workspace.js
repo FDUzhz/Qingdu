@@ -9,11 +9,12 @@ const qualities = {
   lite: '省流 · 1280 / 30',
   jpeg: '兼容 · JPEG',
 };
-const prefs = { Theme: 'system', Compact: false, Quiet: false, Quality: 'auto' };
+const prefs = { Theme: 'system', TextSize: '', Compact: false, Quiet: false, Quality: 'auto' };
 const appearance = matchMedia('(prefers-color-scheme: dark)');
 function applyAppearance() {
   document.documentElement.dataset.theme =
     prefs.Theme === 'system' ? (appearance.matches ? 'dark' : 'light') : prefs.Theme;
+  document.documentElement.dataset.size = prefs.TextSize;
   document.documentElement.classList.toggle('compact', prefs.Compact);
 }
 appearance.addEventListener('change', applyAppearance);
@@ -50,6 +51,9 @@ function preferencesPanel() {
     '<section class="panel preferences"><h3>外观与使用习惯</h3>' +
     '<label>主题<select data-pref="Theme">' +
     options({ system: '跟随系统', light: '浅色', dark: '深色' }, prefs.Theme) +
+    '</select></label>' +
+    '<label>文字大小<select data-pref="TextSize">' +
+    options({ '': '标准', large: '大号', largest: '特大' }, prefs.TextSize) +
     '</select></label>' +
     (mac
       ? ''
@@ -347,6 +351,7 @@ function updateFilters() {
   renderList();
 }
 function renderList() {
+  const restore = focusBookmark(page);
   const trash = tab === '已移除';
   const tabs = ['全部', '已发送', '已接收'];
   if (view === 'transfer') tabs.push('已移除');
@@ -356,6 +361,8 @@ function renderList() {
   $('#tabs').innerHTML = tabs
     .map((t) => button('tab', t, '', tab === t ? 'current' : '', t))
     .join('');
+  for (const btn of document.querySelectorAll('#tabs button'))
+    btn.setAttribute('aria-pressed', String(btn.dataset.key === tab));
   const search = query.toLowerCase().trim();
   const cutoff = Date.now() - (age === 'recent' ? 7 : Number(age)) * 86400000;
   shown = (state.items || []).filter(
@@ -406,6 +413,7 @@ function renderList() {
             ? empty('clip', '暂无剪贴板记录', '发送过的文字与图片会出现在这里')
             : empty('inbox', '还没有传输记录', '发送文件或文字后，可以在这里预览和下载');
   renderBatch();
+  restore();
 }
 function renderBatch() {
   const bar = $('#batch');
@@ -467,7 +475,7 @@ function toggleSelection(key) {
     '#list [data-act="toggleItem"][data-key="' + CSS.escape(key) + '"]',
   );
   if (node) {
-    node.classList.toggle('picked', selected.has(key));
+    node.closest('.entry').classList.toggle('picked', selected.has(key));
     node.setAttribute('aria-checked', String(selected.has(key)));
   }
   renderBatch();
@@ -680,7 +688,13 @@ async function drainJobs() {
         ' · 在传输任务中打开文件夹',
     );
   else if (count)
-    toast(mac && !online ? '已存入传输台，Windows 连接后可查看' : '已发送 ' + count + ' 个文件');
+    toast(
+      mac && !local.paired
+        ? '文件已存入这台 Mac，配对后可在 Windows 查看'
+        : mac && !online
+          ? '已存入传输台，Windows 连接后可查看'
+          : '已发送 ' + count + ' 个文件',
+    );
 }
 function jobAction(name, key) {
   if (name === 'jobs') {
@@ -730,7 +744,7 @@ document.addEventListener('change', (e) => {
 document.addEventListener('keydown', (e) => {
   if (modal.open || e.target.closest('textarea,select,#screen,[contenteditable=true]')) return;
   if (['Delete', 'Backspace'].includes(e.key) && !e.target.closest('input') && tab !== '已移除') {
-    const key = e.target.closest('.entry[data-act=preview]')?.dataset.key;
+    const key = e.target.closest('.entry-main[data-act=preview]')?.dataset.key;
     if ((selecting && selected.size) || (key && itemFor(key)?.ID)) {
       e.preventDefault();
       confirmRemoval(selecting ? [...selected] : [key], selecting);
