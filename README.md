@@ -2,6 +2,31 @@
 
 轻渡把一台 Mac 和一台 Windows 电脑配成一对。Mac 保存文件与历史，Windows 可收发、预览、下载文件，双方都可在被控端明确授权后查看或控制对方。Mac 端以独立应用窗口运行，保留 Dock 图标和菜单栏纸飞机。Windows 使用轻渡自己的窗口和任务栏图标，界面由 Microsoft Edge WebView2 运行时显示。如缺少运行时或启动时前台窗口等待 15 秒仍未完成首屏绘制，会切换到默认浏览器。
 
+## 快速开始
+
+已有客户端时，按[首次连接](#首次连接)完成配对，或查看[安装和升级](#安装和升级)。常用操作见[日常使用](#日常使用)，跨网络使用见[异地连接](#异地连接)。
+
+从源码运行时，在 Apple 芯片 Mac 上准备 Go 1.26、Xcode 工具链和 macOS SDK。克隆仓库后，在项目根目录执行以下命令。
+
+```sh
+QD_OUTPUT=dist ./build.sh
+open dist/轻渡.app
+```
+
+将 `dist/Qingdu.exe` 复制到 Windows 10/11 x64 电脑并双击运行。构建脚本还会把同一份 Windows 程序放入 Mac 应用，方便后续从轻渡中分发。`dist/` 由构建脚本在本机生成，详见[构建与验证](#构建与验证)。
+
+## 项目文档
+
+| 文件 | 用途 |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | AI 开发规范、操作约束 |
+| [README.md](README.md) | 项目介绍、安装和运行方法 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 技术架构、模块依赖与数据流 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 产品规划和开发路线 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度、验证结果与待办事项 |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | 历史技术决策、原因与代价 |
+| [docs/TESTING.md](docs/TESTING.md) | 测试命令与验收标准 |
+
 ## 1.7.0 使用改进
 
 - Windows 可在局域网查找正在配对的 Mac。两端显示剩余配对时间，拒绝或撤回请求后会通知对方。找不到设备时仍可手动填写地址。
@@ -12,24 +37,24 @@
 
 ## 安装和升级
 
-Mac 端退出旧版后，解压 [Mac 安装包](dist/Qingdu-Mac.zip)，将轻渡.app 保存到“应用程序”，双击打开。关闭窗口后仍可从 Dock 或菜单栏恢复，按 ⌘ Q 退出。要在退出后仍显示 Dock 图标，右键点击图标，选择“选项 → 在程序坞中保留”。
+Mac 端退出旧版后，解压 Mac 安装包 `dist/Qingdu-Mac.zip`，将轻渡.app 保存到“应用程序”，双击打开。关闭窗口后仍可从 Dock 或菜单栏恢复，按 ⌘ Q 退出。要在退出后仍显示 Dock 图标，右键点击图标，选择“选项 → 在程序坞中保留”。
 
-在 Mac 的 **设置** 中点击 **发送 Windows 1.7.0 更新包**，在 Windows 旧版传输台下载 **Qingdu-1.7.0.exe**，关闭旧窗口，把新版放在固定位置并双击打开。如果曾将旧的浏览器窗口固定到任务栏，请取消旧快捷方式的固定，再右键固定新窗口。也可以直接使用 [Windows 便携端](dist/Qingdu.exe)。两端沿用原有配对与文件，远程桌面使用系统屏幕选择器，控制 Mac 另需辅助功能权限。
+在 Mac 的 **设置** 中点击 **发送 Windows 1.7.0 更新包**，在 Windows 旧版传输台下载 **Qingdu-1.7.0.exe**，关闭旧窗口，把新版放在固定位置并双击打开。如果曾将旧的浏览器窗口固定到任务栏，请取消旧快捷方式的固定，再右键固定新窗口。也可以直接使用 `dist/Qingdu.exe`。两端沿用原有配对与文件，远程桌面使用系统屏幕选择器，控制 Mac 另需辅助功能权限。
 
 ### Windows 端无法打开时
 
-1. 在已配对的 Mac 上点 **设置 → Windows 端打不开？**，选择可信家庭局域网地址，点 **生成下载地址**。在 Windows 浏览器中输入显示的完整地址，5 分钟内下载 **Qingdu-1.7.0.exe**。也可以用 U 盘拷贝 [Windows 程序](dist/Qingdu.exe)。
+1. 在已配对的 Mac 上点 **设置 → Windows 端打不开？**，选择可信家庭局域网地址，点 **生成下载地址**。在 Windows 浏览器中输入显示的完整地址，5 分钟内下载 **Qingdu-1.7.0.exe**。也可以用 U 盘拷贝 `dist/Qingdu.exe`。
 2. 关闭旧窗口，运行 1.7.0。按住 Shift 启动，或在窗口标题栏右键选择 **切换至浏览器兼容模式**，可以直接使用默认浏览器。兼容模式需要保持轻渡的小窗口运行，浏览器会显示自己的任务栏图标。
 3. 使用独立窗口时，程序会按显示器的缩放比例选择纸飞机图标。若任务栏还保留旧快捷方式，请取消旧版的固定，重新固定新版。
 
 ## 首次连接
 
-1. 在 Apple 芯片 Mac 上解压 [Mac 安装包](dist/Qingdu-Mac.zip)，将轻渡.app 移到「应用程序」后双击打开。需要 macOS 14 或更高版本。首次访问本地网络时按系统提示允许轻渡接收连接。
-2. 把 [Qingdu.exe](dist/Qingdu.exe) 拷贝到 Windows 10/11 x64 电脑，无需安装。也可以在可信家庭局域网点击 Mac 首页的 **获取 Windows 端**，选择 Mac 的局域网地址，生成 5 分钟下载链接。在 Windows 浏览器中完整输入该链接。
+1. 在 Apple 芯片 Mac 上解压 Mac 安装包 `dist/Qingdu-Mac.zip`，将轻渡.app 移到「应用程序」后双击打开。需要 macOS 14 或更高版本。首次访问本地网络时按系统提示允许轻渡接收连接。
+2. 把 `dist/Qingdu.exe` 拷贝到 Windows 10/11 x64 电脑，无需安装。也可以在可信家庭局域网点击 Mac 首页的 **获取 Windows 端**，选择 Mac 的局域网地址，生成 5 分钟下载链接。在 Windows 浏览器中完整输入该链接。
 3. 在 Mac 首页点击 **开始配对**，或在获取安装包的窗口点击 **开启配对**。在 Windows 打开 Qingdu.exe，点击 **查找 Mac**，从列表选择 Mac 显示的局域网地址。也可以点 **连接设备**，手动输入 Mac 的 IPv4 地址，不带端口或协议。两台电脑的三组配对码应完全相同。确认一致后，在 Mac 点击 **允许配对**。配对窗口开放 3 分钟，过期可重新开启。
 4. 以后打开两端应用即可按已保存的地址重连。Mac 地址变化时，在 Windows 点击右上角连接按钮更新地址。关闭 Windows 窗口会退出应用。如需保留全局截图快捷键，可将窗口最小化。
 
-应用图标提供 [PNG](dist/Qingdu.png)、[ICNS](dist/Qingdu.icns) 和 [ICO](dist/Qingdu.ico)。Mac 压缩包默认使用本机临时签名，未公证。构建时可指定 QD_SIGN_IDENTITY 来沿用同一签名身份。Windows 包没有商业代码签名。临时分发 exe 的 HTTP 地址不加密，不包含个人文件。只在可信网络使用。可以在 Windows PowerShell 运行 `Get-FileHash .\Qingdu.exe -Algorithm SHA256`，与 Mac 上的 [SHA256SUMS.txt](dist/SHA256SUMS.txt) 比对。如有差异请勿运行。
+应用图标提供 `dist/Qingdu.png`、`dist/Qingdu.icns` 和 `dist/Qingdu.ico`。Mac 压缩包默认使用本机临时签名，未公证。构建时可指定 QD_SIGN_IDENTITY 来沿用同一签名身份。Windows 包没有商业代码签名。临时分发 exe 的 HTTP 地址不加密，不包含个人文件。只在可信网络使用。按下载后的实际文件名，在 Windows PowerShell 运行 `Get-FileHash .\Qingdu.exe -Algorithm SHA256`，与 Mac 上 `dist/SHA256SUMS.txt` 中的 `Qingdu.exe` 条目比对。如有差异请勿运行。
 
 ## Windows 下载位置
 
@@ -106,8 +131,19 @@ Windows 建议保持 WebView2 运行时更新。看到工具栏显示 **H.264** 
 
 ## 构建与验证
 
-在 Apple 芯片 Mac 上使用 Go 1.26、Xcode 工具链和 macOS SDK 构建。Windows 的 Go 依赖已放在 vendor 目录，第三方许可见 [notices.txt](web/notices.txt)。运行 `./build.sh` 生成应用、Windows 便携端、Mac ZIP 与校验文件。运行 `go test -race ./...` 和 `go vet ./...` 检查后端。
+[构建脚本](build.sh) 使用 Swift 生成图标，交叉编译 Windows x64 程序，再构建、签名和压缩 Mac 应用。依赖随 [vendor](vendor/) 提交，第三方许可见 [notices.txt](web/notices.txt)。输出目录默认是 `dist/`，可通过 `QD_OUTPUT` 指定其他目录。
 
-运行 `node tests/desktop-player.cjs` 可模拟播放卡顿和解码超时。浏览器联测脚本使用 Node.js 和 playwright-core。可通过 CHROME 环境变量指定本机 Chromium 路径，再运行 `node tests/smoke.cjs dist/轻渡.app/Contents/MacOS/Qingdu`。联测使用独立的回环端口 47836。脚本在临时目录运行两端角色，使用回环网络，不触发真实录屏或键鼠事件。
+| 默认产物 | 使用方式 |
+| --- | --- |
+| `dist/轻渡.app` | 在本机打开，或移至「应用程序」 |
+| `dist/Qingdu-Mac.zip` | 将独立应用分发到其他受支持的 Mac |
+| `dist/Qingdu.exe` | 在 Windows x64 上直接运行 |
+| `dist/SHA256SUMS.txt` | 核对 Windows 程序与 Mac ZIP 的 SHA-256 |
 
-跨设备验证步骤见 [Windows 与 Mac 实机检查](tests/DEVICES.md)。
+```sh
+go test -race ./...
+go vet ./...
+node tests/desktop-player.cjs
+```
+
+完整命令、环境要求与通过条件见[测试与验收](docs/TESTING.md)。真实设备验证按[双机检查表](tests/DEVICES.md)执行，投屏基准与复现方法见[性能记录](tests/PERFORMANCE.md)。
